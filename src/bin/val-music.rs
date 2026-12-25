@@ -29,6 +29,7 @@ const STATUS_REFRESH_MS: u32 = 1000;
 
 enum WorkerCommand {
     SetEnabled(bool),
+    SetBenchmarkEnabled(bool),
     ReloadConfig,
     Stop,
 }
@@ -42,6 +43,7 @@ fn run_tray() -> anyhow::Result<()> {
     let cfg = AppConfig::load_or_create(&config_path)?;
     let detector = HudDetector::new(cfg.hud_boxes.clone())?;
 
+    let initial_benchmark_enabled = cfg.benchmark_logging;
     let initial_status = RuntimeStatus {
         enabled: true,
         gate: GateStatus::Inactive,
@@ -82,6 +84,9 @@ fn run_tray() -> anyhow::Result<()> {
                         *st = runtime.status();
                     }
                 }
+                Ok(WorkerCommand::SetBenchmarkEnabled(enabled)) => {
+                    runtime.set_benchmark_enabled(enabled);
+                }
                 Ok(WorkerCommand::ReloadConfig) => {
                     if let Ok(new_cfg) = AppConfig::load_or_create(&worker_config_path) {
                         let _ = runtime.reload_config(new_cfg);
@@ -105,6 +110,8 @@ fn run_tray() -> anyhow::Result<()> {
     let menu = Menu::new();
     let status_item = MenuItem::new(format_status_label(&initial_status), false, None);
     let enabled_item = CheckMenuItem::new("Enabled", true, true, None);
+    let benchmark_item =
+        CheckMenuItem::new("Benchmark Logging", true, initial_benchmark_enabled, None);
     let open_config_item = MenuItem::new("Open Config Folder", true, None);
     let reload_config_item = MenuItem::new("Reload Config", true, None);
     let exit_item = MenuItem::new("Exit", true, None);
@@ -112,12 +119,14 @@ fn run_tray() -> anyhow::Result<()> {
     menu.append(&status_item)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&enabled_item)?;
+    menu.append(&benchmark_item)?;
     menu.append(&open_config_item)?;
     menu.append(&reload_config_item)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&exit_item)?;
 
     let enabled_id = enabled_item.id().clone();
+    let benchmark_id = benchmark_item.id().clone();
     let open_config_id = open_config_item.id().clone();
     let reload_config_id = reload_config_item.id().clone();
     let exit_id = exit_item.id().clone();
@@ -160,6 +169,9 @@ fn run_tray() -> anyhow::Result<()> {
                     if event.id == enabled_id {
                         let is_enabled = enabled_item.is_checked();
                         let _ = cmd_tx.send(WorkerCommand::SetEnabled(is_enabled));
+                    } else if event.id == benchmark_id {
+                        let is_bench = benchmark_item.is_checked();
+                        let _ = cmd_tx.send(WorkerCommand::SetBenchmarkEnabled(is_bench));
                     } else if event.id == open_config_id {
                         open_config_folder(&config_path);
                     } else if event.id == reload_config_id {

@@ -66,6 +66,9 @@ enum Commands {
         /// Log gate/state changes and intended media actions without pausing/resuming media.
         #[arg(long)]
         dry_run: bool,
+        /// Enable CPU/RAM/VRAM/latency benchmarking (writes CSV + prints 5s lines to stdout).
+        #[arg(long)]
+        benchmark: bool,
         /// Optional path to config JSON (defaults to %APPDATA%\ValMusicPauser\config.json).
         #[arg(long)]
         config: Option<PathBuf>,
@@ -130,7 +133,11 @@ fn main() -> anyhow::Result<()> {
             start_sec,
             duration_sec,
         } => cmd_replay(video, ground_truth, dump_debug, fps, start_sec, duration_sec),
-        Commands::Run { dry_run, config } => cmd_run(dry_run, config),
+        Commands::Run {
+            dry_run,
+            benchmark,
+            config,
+        } => cmd_run(dry_run, benchmark, config),
         Commands::Snapshot { out, config } => cmd_snapshot(out, config),
     }
 }
@@ -207,9 +214,12 @@ fn cmd_snapshot(out: PathBuf, config_path: Option<PathBuf>) -> anyhow::Result<()
     Ok(())
 }
 
-fn cmd_run(dry_run: bool, config_path: Option<PathBuf>) -> anyhow::Result<()> {
+fn cmd_run(dry_run: bool, benchmark: bool, config_path: Option<PathBuf>) -> anyhow::Result<()> {
     let path = config_path.unwrap_or_else(default_config_path);
-    let cfg = AppConfig::load_or_create(&path)?;
+    let mut cfg = AppConfig::load_or_create(&path)?;
+    if benchmark {
+        cfg.benchmark_logging = true;
+    }
     let detector = HudDetector::new(cfg.hud_boxes.clone())?;
     let gate = RiotLockfileGate::default();
     let media = GsmtcController::new(
@@ -257,6 +267,11 @@ fn cmd_run(dry_run: bool, config_path: Option<PathBuf>) -> anyhow::Result<()> {
             );
             prev_gate = status.gate;
             prev_state = status.state;
+        }
+        if benchmark {
+            if let Some(row) = runtime.take_benchmark_row() {
+                println!("[BENCH] {row}");
+            }
         }
 
         thread::sleep(sleep_dur);

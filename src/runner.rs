@@ -1,5 +1,6 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::benchmark::{default_benchmark_path, BenchmarkTracker};
 use crate::config::AppConfig;
 use crate::detectors::HudDetector;
 use crate::frame::FrameSource;
@@ -38,6 +39,8 @@ where
     last_gate: GateStatus,
     last_action: MusicAction,
     last_now_sec: f64,
+    benchmark: BenchmarkTracker,
+    last_benchmark_row: Option<String>,
 }
 
 impl<G, M, F> RuntimeLoop<G, M, F>
@@ -59,6 +62,7 @@ where
             cfg.cooldown_sec,
             cfg.pre_pause_buy_phase_sec,
         );
+        let benchmark = BenchmarkTracker::new(cfg.benchmark_logging, default_benchmark_path());
         Self {
             cfg,
             gate,
@@ -72,7 +76,21 @@ where
             last_gate: GateStatus::Inactive,
             last_action: MusicAction::None,
             last_now_sec: 0.0,
+            benchmark,
+            last_benchmark_row: None,
         }
+    }
+
+    pub fn set_benchmark_enabled(&mut self, enabled: bool) {
+        self.benchmark.set_enabled(enabled, self.last_now_sec);
+    }
+
+    pub fn benchmark_enabled(&self) -> bool {
+        self.benchmark.enabled()
+    }
+
+    pub fn take_benchmark_row(&mut self) -> Option<String> {
+        self.last_benchmark_row.take()
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
@@ -112,6 +130,9 @@ where
         self.last_gate = GateStatus::Inactive;
         let action = self.sm.on_gate_inactive(self.last_now_sec);
         self.last_action = action;
+        if self.benchmark.enabled() {
+            let _ = self.benchmark.write_summary();
+        }
         if !self.dry_run && (action == MusicAction::Resume || self.media.has_paused_sessions()) {
             let _ = self.media.resume_if_we_paused();
         }
@@ -146,6 +167,13 @@ where
         if !self.enabled {
             self.capture = None;
             self.last_gate = GateStatus::Inactive;
+            self.last_benchmark_row = self.benchmark.record(
+                now_sec,
+                &GateStatus::Inactive,
+                self.sm.current_state(),
+                None,
+                None,
+            );
             return Ok(SLEEP_DISABLED);
         }
 
@@ -161,6 +189,13 @@ where
                 if action == MusicAction::Resume && !self.dry_run {
                     let _ = self.media.resume_if_we_paused();
                 }
+                self.last_benchmark_row = self.benchmark.record(
+                    now_sec,
+                    &self.last_gate,
+                    self.sm.current_state(),
+                    None,
+                    None,
+                );
                 Ok(SLEEP_INACTIVE)
             }
             GateStatus::UnfocusedHold { .. } => {
@@ -171,6 +206,13 @@ where
                 if action == MusicAction::Pause && !self.dry_run {
                     let _ = self.media.pause();
                 }
+                self.last_benchmark_row = self.benchmark.record(
+                    now_sec,
+                    &self.last_gate,
+                    self.sm.current_state(),
+                    None,
+                    None,
+                );
                 Ok(SLEEP_UNFOCUSED)
             }
             GateStatus::Active { .. } => {
@@ -181,6 +223,7 @@ where
                     }
                 }
 
+                let t_cap = Instant::now();
                 let frame_opt = match self.capture.as_mut() {
                     Some(source) => match source.next_frame() {
                         Ok(opt) => opt,
@@ -191,9 +234,12 @@ where
                     },
                     None => return Ok(SLEEP_CAPTURE_RETRY),
                 };
+                let capture_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
 
                 if let Some(frame) = frame_opt {
+                    let t_det = Instant::now();
                     let det = self.detector.analyze(&frame);
+                    let detect_ms = t_det.elapsed().as_secs_f64() * 1000.0;
                     let action = self.sm.update(det, now_sec);
                     self.last_action = action;
                     if !self.dry_run {
@@ -207,6 +253,21 @@ where
                             MusicAction::None => {}
                         }
                     }
+                    self.last_benchmark_row = self.benchmark.record(
+                        now_sec,
+                        &self.last_gate,
+                        self.sm.current_state(),
+                        Some(capture_ms),
+                        Some(detect_ms),
+                    );
+                } else {
+                    self.last_benchmark_row = self.benchmark.record(
+                        now_sec,
+                        &self.last_gate,
+                        self.sm.current_state(),
+                        None,
+                        None,
+                    );
                 }
 
                 Ok(Duration::from_secs_f64(

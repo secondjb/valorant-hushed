@@ -38,6 +38,8 @@ pub struct AppConfig {
     pub cooldown_sec: f32,
     pub pre_pause_buy_phase_sec: u32,
     pub only_when_focused: bool,
+    #[serde(default)]
+    pub benchmark_logging: bool,
     pub allowed_queues: Vec<String>,
     pub preferred_media_apps: Vec<String>,
     pub ignored_media_apps: Vec<String>,
@@ -52,6 +54,7 @@ impl Default for AppConfig {
             cooldown_sec: 1.0,
             pre_pause_buy_phase_sec: 3,
             only_when_focused: true,
+            benchmark_logging: false,
             allowed_queues: vec![
                 "competitive".to_string(),
                 "swiftplay".to_string(),
