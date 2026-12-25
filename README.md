@@ -35,23 +35,25 @@ Lightweight, silent in your system tray, and **100% Vanguard-safe**.
 
 ## Benchmarks
 
-*Placeholder values — real benchmark data coming soon.*
+Measured during a live Valorant match using Hushed's built-in **Benchmark Logging** (`4 Hz` active capture, `0 Hz` when idle or unfocused):
 
 ### System Resource Usage
 
 | State | CPU (Total) | CPU (1-Core) | RAM (Working Set) | RAM (Private) | GPU VRAM |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Idle / Unfocused** | `TBD%` (peak `TBD%`) | `TBD%` (peak `TBD%`) | `TBD MB` (peak `TBD MB`) | `TBD MB` (peak `TBD MB`) | `TBD MB` (peak `TBD MB`) |
-| **Active (In-Match)** | `TBD%` (peak `TBD%`) | `TBD%` (peak `TBD%`) | `TBD MB` (peak `TBD MB`) | `TBD MB` (peak `TBD MB`) | `TBD MB` (peak `TBD MB`) |
+| **Idle / Unfocused** | `0.07%` (peak `0.31%`) | `1.05%` (peak `4.92%`) | `7.0 MB` (peak `16.0 MB`) | `16.4 MB` (peak `34.8 MB`) | `0.0 MB` (peak `0.0 MB`) |
+| **Active (In-Match)** | `0.59%` (peak `0.72%`) | `9.45%` (peak `11.49%`) | `56.7 MB` (peak `62.1 MB`) | `75.5 MB` (peak `77.1 MB`) | `71.1 MB` (peak `71.1 MB`) |
 
 ### Frame Processing Latency (Active In-Match)
 
 | Stage | Avg | Peak |
 | :--- | :---: | :---: |
-| **Screen Capture (DXGI)** | `TBD ms` | `TBD ms` |
-| **HUD Detection** | `TBD ms` | `TBD ms` |
+| **Screen Capture (DXGI)** | `27.5 ms` | `85.5 ms` |
+| **HUD Detection** | `1.8 ms` | `3.5 ms` |
 
-*Test system: `TBD CPU`, `TBD GPU`, `TBD resolution / HDR or SDR`, `TBD sample duration`.*
+*Test system: `AMD Ryzen 7 7800X3D`, `NVIDIA GeForce RTX 4070`, `3840×2160 (4K) HDR`, live Swiftplay match (`1,141` active frames across `73` five-second intervals + `43` idle/unfocused intervals).*
+
+> **Disclaimer:** Actual resource usage will vary depending on your CPU, GPU, display resolution, HDR vs. SDR mode, and graphics drivers. These measurements represent the **heaviest-case** configuration (4K HDR FP16 capture + tonemapping)—1080p/1440p or SDR setups typically use less RAM, VRAM, and capture time. Active GPU VRAM (`~71 MB`) is the Windows DXGI desktop duplication surface for 4K HDR and drops to `0 MB` whenever you Alt-Tab, return to menus, or close Valorant. You can measure your own system anytime by enabling **Benchmark Logging** in the tray menu.
 
 ## Settings (Optional)
 
