@@ -36,30 +36,41 @@ const CANONICAL_WIDTH: u32 = 1920;
 const CANONICAL_HEIGHT: u32 = 1080;
 const DEFAULT_ACQUIRE_TIMEOUT_MS: u32 = 50;
 
-/// Canonical 1080p HUD ROIs covering 100% of `HudDetector::analyze()`.
-/// Max rect is `1080 x 390` (2160 x 780 at 4K = ~13.5 MB FP16 vs 66.35 MB full-frame).
+/// Canonical 1080p HUD ROI packed into a single staging atlas.
+/// `banners (690, 122, 1230, 304)` is completely contained inside `center (420, 120, 1500, 900)`,
+/// so 7 non-overlapping copies cover 100% of `HudDetector::analyze()`.
 #[derive(Clone, Copy)]
-struct Roi1080 {
+struct AtlasRoi {
     x1: u32,
     y1: u32,
     x2: u32,
     y2: u32,
+    dst_x: u32,
+    dst_y: u32,
 }
 
-const HUD_ROIS: [Roi1080; 9] = [
-    Roi1080 { x1: 898, y1: 14, x2: 1022, y2: 82 },    // top_timer (124x68)
-    Roi1080 { x1: 690, y1: 122, x2: 1230, y2: 304 },  // banners (540x182)
-    Roi1080 { x1: 568, y1: 1004, x2: 712, y2: 1066 }, // alive_hud HP (144x62)
-    Roi1080 { x1: 116, y1: 848, x2: 278, y2: 878 },   // spectator_banner (162x30)
-    Roi1080 { x1: 1514, y1: 298, x2: 1896, y2: 618 }, // killed_by + card (382x320)
-    Roi1080 { x1: 1850, y1: 26, x2: 1888, y2: 64 },   // buy_menu_x (38x38)
-    Roi1080 { x1: 38, y1: 48, x2: 362, y2: 362 },     // minimap (324x314)
-    Roi1080 { x1: 420, y1: 120, x2: 1500, y2: 510 },  // center_top (1080x390)
-    Roi1080 { x1: 420, y1: 510, x2: 1500, y2: 900 },  // center_bot (1080x390)
-];
+impl AtlasRoi {
+    const fn w(self) -> u32 {
+        self.x2 - self.x1
+    }
 
-const MAX_ROI_W_1080: u32 = 1080;
-const MAX_ROI_H_1080: u32 = 390;
+    const fn h(self) -> u32 {
+        self.y2 - self.y1
+    }
+}
+
+const ATLAS_W_1080: u32 = 1080;
+const ATLAS_H_1080: u32 = 1100;
+
+const PACKED_ROIS: [AtlasRoi; 7] = [
+    AtlasRoi { x1: 420, y1: 120, x2: 1500, y2: 900, dst_x: 0, dst_y: 0 },     // center (1080x780)
+    AtlasRoi { x1: 1514, y1: 298, x2: 1896, y2: 618, dst_x: 0, dst_y: 780 },  // killed_by (382x320)
+    AtlasRoi { x1: 38, y1: 48, x2: 362, y2: 362, dst_x: 382, dst_y: 780 },    // minimap (324x314)
+    AtlasRoi { x1: 568, y1: 1004, x2: 712, y2: 1066, dst_x: 706, dst_y: 780 },// alive_hud (144x62)
+    AtlasRoi { x1: 898, y1: 14, x2: 1022, y2: 82, dst_x: 850, dst_y: 780 },   // top_timer (124x68)
+    AtlasRoi { x1: 1850, y1: 26, x2: 1888, y2: 64, dst_x: 974, dst_y: 780 },  // buy_menu_x (38x38)
+    AtlasRoi { x1: 116, y1: 848, x2: 278, y2: 878, dst_x: 706, dst_y: 850 },  // spectator (162x30)
+];
 
 /// Fast FP16 -> linear 14-bit -> sRGB 8-bit lookup tables.
 /// Total memory: 128 KB + 16 KB = 144 KB. Eliminates `f16_to_f32` and `powf()` from the hot loop.
@@ -780,10 +791,9 @@ impl DxgiCapture {
         Ok(staging)
     }
 
-    fn write_roi_into_1080p(
+    fn read_atlas_into_1080p(
         &self,
         staging: &ID3D11Texture2D,
-        roi: Roi1080,
         src_w: u32,
         src_h: u32,
         format: DXGI_FORMAT,
@@ -805,59 +815,73 @@ impl DxgiCapture {
             }
 
             let out_w = CANONICAL_WIDTH as usize;
-            let sx_w = (roi.x2 - roi.x1) as usize;
-            let sy_h = (roi.y2 - roi.y1) as usize;
 
             if src_w == CANONICAL_WIDTH * 2 && src_h == CANONICAL_HEIGHT * 2 {
-                let copy_h = sy_h * 2;
+                let atlas_h = (ATLAS_H_1080 * 2) as usize;
                 let total_bytes = row_pitch
-                    .checked_mul(copy_h)
+                    .checked_mul(atlas_h)
                     .context("staging buffer size overflow")?;
                 let raw_bytes = unsafe { slice::from_raw_parts(data_ptr, total_bytes) };
 
                 if format == DXGI_FORMAT_B8G8R8A8_UNORM {
-                    for oy in 0..sy_h {
-                        let row0 = (oy * 2) * row_pitch;
-                        let row1 = row0 + row_pitch;
-                        let dst_row = ((roi.y1 as usize) + oy) * out_w * 4 + (roi.x1 as usize) * 4;
-                        for ox in 0..sx_w {
-                            let sx = ox * 8;
-                            let dst = dst_row + ox * 4;
-                            for c in 0..4 {
-                                let sum = u32::from(raw_bytes[row0 + sx + c])
-                                    + u32::from(raw_bytes[row0 + sx + 4 + c])
-                                    + u32::from(raw_bytes[row1 + sx + c])
-                                    + u32::from(raw_bytes[row1 + sx + 4 + c]);
-                                buf.bgra[dst + c] = ((sum + 2) / 4) as u8;
+                    for roi in PACKED_ROIS {
+                        let sx_w = roi.w() as usize;
+                        let sy_h = roi.h() as usize;
+                        let ax_byte = (roi.dst_x * 2) as usize * 4;
+                        let ay_base = (roi.dst_y * 2) as usize;
+                        for oy in 0..sy_h {
+                            let row0 = (ay_base + oy * 2) * row_pitch + ax_byte;
+                            let row1 = row0 + row_pitch;
+                            let dst_row =
+                                ((roi.y1 as usize) + oy) * out_w * 4 + (roi.x1 as usize) * 4;
+                            for ox in 0..sx_w {
+                                let sx = ox * 8;
+                                let dst = dst_row + ox * 4;
+                                for c in 0..4 {
+                                    let sum = u32::from(raw_bytes[row0 + sx + c])
+                                        + u32::from(raw_bytes[row0 + sx + 4 + c])
+                                        + u32::from(raw_bytes[row1 + sx + c])
+                                        + u32::from(raw_bytes[row1 + sx + 4 + c]);
+                                    buf.bgra[dst + c] = ((sum + 2) / 4) as u8;
+                                }
                             }
                         }
                     }
                     Ok(())
                 } else if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-                    for oy in 0..sy_h {
-                        let row0 = &raw_bytes[(oy * 2) * row_pitch..(oy * 2 + 1) * row_pitch];
-                        let row1 = &raw_bytes[(oy * 2 + 1) * row_pitch..(oy * 2 + 2) * row_pitch];
-                        let dst_row = ((roi.y1 as usize) + oy) * out_w * 4 + (roi.x1 as usize) * 4;
-                        for ox in 0..sx_w {
-                            let sx = ox * 16;
-                            let r00 = u16::from_ne_bytes([row0[sx], row0[sx + 1]]);
-                            let g00 = u16::from_ne_bytes([row0[sx + 2], row0[sx + 3]]);
-                            let b00 = u16::from_ne_bytes([row0[sx + 4], row0[sx + 5]]);
-                            let r10 = u16::from_ne_bytes([row0[sx + 8], row0[sx + 9]]);
-                            let g10 = u16::from_ne_bytes([row0[sx + 10], row0[sx + 11]]);
-                            let b10 = u16::from_ne_bytes([row0[sx + 12], row0[sx + 13]]);
-                            let r01 = u16::from_ne_bytes([row1[sx], row1[sx + 1]]);
-                            let g01 = u16::from_ne_bytes([row1[sx + 2], row1[sx + 3]]);
-                            let b01 = u16::from_ne_bytes([row1[sx + 4], row1[sx + 5]]);
-                            let r11 = u16::from_ne_bytes([row1[sx + 8], row1[sx + 9]]);
-                            let g11 = u16::from_ne_bytes([row1[sx + 10], row1[sx + 11]]);
-                            let b11 = u16::from_ne_bytes([row1[sx + 12], row1[sx + 13]]);
+                    for roi in PACKED_ROIS {
+                        let sx_w = roi.w() as usize;
+                        let sy_h = roi.h() as usize;
+                        let ax_byte = (roi.dst_x * 2) as usize * 8;
+                        let ay_base = (roi.dst_y * 2) as usize;
+                        for oy in 0..sy_h {
+                            let r0_start = (ay_base + oy * 2) * row_pitch + ax_byte;
+                            let r1_start = (ay_base + oy * 2 + 1) * row_pitch + ax_byte;
+                            let row0 = &raw_bytes[r0_start..r0_start + sx_w * 16];
+                            let row1 = &raw_bytes[r1_start..r1_start + sx_w * 16];
+                            let dst_row =
+                                ((roi.y1 as usize) + oy) * out_w * 4 + (roi.x1 as usize) * 4;
+                            for ox in 0..sx_w {
+                                let sx = ox * 16;
+                                let r00 = u16::from_ne_bytes([row0[sx], row0[sx + 1]]);
+                                let g00 = u16::from_ne_bytes([row0[sx + 2], row0[sx + 3]]);
+                                let b00 = u16::from_ne_bytes([row0[sx + 4], row0[sx + 5]]);
+                                let r10 = u16::from_ne_bytes([row0[sx + 8], row0[sx + 9]]);
+                                let g10 = u16::from_ne_bytes([row0[sx + 10], row0[sx + 11]]);
+                                let b10 = u16::from_ne_bytes([row0[sx + 12], row0[sx + 13]]);
+                                let r01 = u16::from_ne_bytes([row1[sx], row1[sx + 1]]);
+                                let g01 = u16::from_ne_bytes([row1[sx + 2], row1[sx + 3]]);
+                                let b01 = u16::from_ne_bytes([row1[sx + 4], row1[sx + 5]]);
+                                let r11 = u16::from_ne_bytes([row1[sx + 8], row1[sx + 9]]);
+                                let g11 = u16::from_ne_bytes([row1[sx + 10], row1[sx + 11]]);
+                                let b11 = u16::from_ne_bytes([row1[sx + 12], row1[sx + 13]]);
 
-                            let dst = dst_row + ox * 4;
-                            buf.bgra[dst] = self.fp16_lut.tonemap_avg4(b00, b10, b01, b11);
-                            buf.bgra[dst + 1] = self.fp16_lut.tonemap_avg4(g00, g10, g01, g11);
-                            buf.bgra[dst + 2] = self.fp16_lut.tonemap_avg4(r00, r10, r01, r11);
-                            buf.bgra[dst + 3] = 255;
+                                let dst = dst_row + ox * 4;
+                                buf.bgra[dst] = self.fp16_lut.tonemap_avg4(b00, b10, b01, b11);
+                                buf.bgra[dst + 1] = self.fp16_lut.tonemap_avg4(g00, g10, g01, g11);
+                                buf.bgra[dst + 2] = self.fp16_lut.tonemap_avg4(r00, r10, r01, r11);
+                                buf.bgra[dst + 3] = 255;
+                            }
                         }
                     }
                     Ok(())
@@ -866,34 +890,48 @@ impl DxgiCapture {
                 }
             } else if src_w == CANONICAL_WIDTH && src_h == CANONICAL_HEIGHT {
                 let total_bytes = row_pitch
-                    .checked_mul(sy_h)
+                    .checked_mul(ATLAS_H_1080 as usize)
                     .context("staging buffer size overflow")?;
                 let raw_bytes = unsafe { slice::from_raw_parts(data_ptr, total_bytes) };
 
                 if format == DXGI_FORMAT_B8G8R8A8_UNORM {
-                    let row_bytes = sx_w * 4;
-                    for oy in 0..sy_h {
-                        let src_start = oy * row_pitch;
-                        let dst_start =
-                            ((roi.y1 as usize) + oy) * out_w * 4 + (roi.x1 as usize) * 4;
-                        buf.bgra[dst_start..dst_start + row_bytes]
-                            .copy_from_slice(&raw_bytes[src_start..src_start + row_bytes]);
+                    for roi in PACKED_ROIS {
+                        let sx_w = roi.w() as usize;
+                        let sy_h = roi.h() as usize;
+                        let row_bytes = sx_w * 4;
+                        let ax_byte = (roi.dst_x as usize) * 4;
+                        let ay_base = roi.dst_y as usize;
+                        for oy in 0..sy_h {
+                            let src_start = (ay_base + oy) * row_pitch + ax_byte;
+                            let dst_start =
+                                ((roi.y1 as usize) + oy) * out_w * 4 + (roi.x1 as usize) * 4;
+                            buf.bgra[dst_start..dst_start + row_bytes]
+                                .copy_from_slice(&raw_bytes[src_start..src_start + row_bytes]);
+                        }
                     }
                     Ok(())
                 } else if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-                    for oy in 0..sy_h {
-                        let row = &raw_bytes[oy * row_pitch..(oy + 1) * row_pitch];
-                        let dst_row = ((roi.y1 as usize) + oy) * out_w * 4 + (roi.x1 as usize) * 4;
-                        for ox in 0..sx_w {
-                            let sx = ox * 8;
-                            let r = u16::from_ne_bytes([row[sx], row[sx + 1]]);
-                            let g = u16::from_ne_bytes([row[sx + 2], row[sx + 3]]);
-                            let b = u16::from_ne_bytes([row[sx + 4], row[sx + 5]]);
-                            let dst = dst_row + ox * 4;
-                            buf.bgra[dst] = self.fp16_lut.tonemap_u16(b);
-                            buf.bgra[dst + 1] = self.fp16_lut.tonemap_u16(g);
-                            buf.bgra[dst + 2] = self.fp16_lut.tonemap_u16(r);
-                            buf.bgra[dst + 3] = 255;
+                    for roi in PACKED_ROIS {
+                        let sx_w = roi.w() as usize;
+                        let sy_h = roi.h() as usize;
+                        let ax_byte = (roi.dst_x as usize) * 8;
+                        let ay_base = roi.dst_y as usize;
+                        for oy in 0..sy_h {
+                            let r_start = (ay_base + oy) * row_pitch + ax_byte;
+                            let row = &raw_bytes[r_start..r_start + sx_w * 8];
+                            let dst_row =
+                                ((roi.y1 as usize) + oy) * out_w * 4 + (roi.x1 as usize) * 4;
+                            for ox in 0..sx_w {
+                                let sx = ox * 8;
+                                let r = u16::from_ne_bytes([row[sx], row[sx + 1]]);
+                                let g = u16::from_ne_bytes([row[sx + 2], row[sx + 3]]);
+                                let b = u16::from_ne_bytes([row[sx + 4], row[sx + 5]]);
+                                let dst = dst_row + ox * 4;
+                                buf.bgra[dst] = self.fp16_lut.tonemap_u16(b);
+                                buf.bgra[dst + 1] = self.fp16_lut.tonemap_u16(g);
+                                buf.bgra[dst + 2] = self.fp16_lut.tonemap_u16(r);
+                                buf.bgra[dst + 3] = 255;
+                            }
                         }
                     }
                     Ok(())
@@ -1053,7 +1091,10 @@ impl DxgiCapture {
             return Ok(AcquireStep::Frame(false));
         }
 
-        let roi_res = (|| -> anyhow::Result<()> {
+        let mut atlas_job: Option<(ID3D11Texture2D, u32, u32, DXGI_FORMAT)> = None;
+        let mut fallback_job: Option<(ID3D11Texture2D, u32, u32, DXGI_FORMAT)> = None;
+
+        let copy_res = (|| -> anyhow::Result<()> {
             let resource = resource.context("AcquireNextFrame returned null resource")?;
             let src_tex: ID3D11Texture2D = resource
                 .cast()
@@ -1073,14 +1114,12 @@ impl DxgiCapture {
             if is_4k || is_1080p {
                 let scale = if is_4k { 2u32 } else { 1u32 };
                 let staging = self.ensure_staging(
-                    MAX_ROI_W_1080 * scale,
-                    MAX_ROI_H_1080 * scale,
+                    ATLAS_W_1080 * scale,
+                    ATLAS_H_1080 * scale,
                     src_desc.Format,
                 )?;
 
-                ensure_canonical_buf(buf, timestamp_sec);
-
-                for roi in HUD_ROIS {
+                for roi in PACKED_ROIS {
                     let src_box = D3D11_BOX {
                         left: roi.x1 * scale,
                         top: roi.y1 * scale,
@@ -1089,28 +1128,21 @@ impl DxgiCapture {
                         bottom: roi.y2 * scale,
                         back: 1,
                     };
-                    // SAFETY: `src_box` lies within `src_tex` and fits within `staging`.
+                    // SAFETY: `src_box` lies within `src_tex` and fits non-overlappingly in `staging`.
                     unsafe {
                         self.context.CopySubresourceRegion(
                             &staging,
                             0,
-                            0,
-                            0,
+                            roi.dst_x * scale,
+                            roi.dst_y * scale,
                             0,
                             &src_tex,
                             0,
                             Some(&src_box),
                         );
                     }
-                    self.write_roi_into_1080p(
-                        &staging,
-                        roi,
-                        src_desc.Width,
-                        src_desc.Height,
-                        src_desc.Format,
-                        buf,
-                    )?;
                 }
+                atlas_job = Some((staging, src_desc.Width, src_desc.Height, src_desc.Format));
                 Ok(())
             } else {
                 // Fallback for non-1080p/non-4K desktop resolutions.
@@ -1122,18 +1154,12 @@ impl DxgiCapture {
                 unsafe {
                     self.context.CopyResource(&staging, &src_tex);
                 }
-                *buf = self.read_staging_to_1080p(
-                    &staging,
-                    src_desc.Width,
-                    src_desc.Height,
-                    src_desc.Format,
-                    timestamp_sec,
-                )?;
+                fallback_job = Some((staging, src_desc.Width, src_desc.Height, src_desc.Format));
                 Ok(())
             }
         })();
 
-        // Release the DXGI frame promptly.
+        // Release the DXGI frame immediately after queueing GPU copies so DWM/Valorant is never blocked.
         // SAFETY: Releases the frame acquired above.
         let release_res = unsafe { duplication.ReleaseFrame() };
         if let Err(err) = release_res {
@@ -1142,7 +1168,15 @@ impl DxgiCapture {
             }
         }
 
-        roi_res?;
+        copy_res?;
+
+        if let Some((staging, width, height, format)) = atlas_job {
+            ensure_canonical_buf(buf, timestamp_sec);
+            self.read_atlas_into_1080p(&staging, width, height, format, buf)?;
+        } else if let Some((staging, width, height, format)) = fallback_job {
+            *buf = self.read_staging_to_1080p(&staging, width, height, format, timestamp_sec)?;
+        }
+
         buf.timestamp_sec = timestamp_sec;
         self.has_valid_frame = true;
         Ok(AcquireStep::Frame(true))
@@ -1475,5 +1509,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn packed_atlas_rois_fit_without_overlap() {
+        for (i, a) in PACKED_ROIS.iter().enumerate() {
+            let ax2 = a.dst_x + a.w();
+            let ay2 = a.dst_y + a.h();
+            assert!(
+                ax2 <= ATLAS_W_1080 && ay2 <= ATLAS_H_1080,
+                "ROI {i} exceeds atlas bounds: ({}, {})..({}, {}) > ({ATLAS_W_1080}, {ATLAS_H_1080})",
+                a.dst_x, a.dst_y, ax2, ay2
+            );
+            for (j, b) in PACKED_ROIS.iter().enumerate().skip(i + 1) {
+                let bx2 = b.dst_x + b.w();
+                let by2 = b.dst_y + b.h();
+                let overlaps =
+                    a.dst_x < bx2 && ax2 > b.dst_x && a.dst_y < by2 && ay2 > b.dst_y;
+                assert!(
+                    !overlaps,
+                    "ROI {i} ({}, {})..({}, {}) overlaps ROI {j} ({}, {})..({}, {})",
+                    a.dst_x, a.dst_y, ax2, ay2, b.dst_x, b.dst_y, bx2, by2
+                );
+            }
+        }
+
+        // Verify `banners` (690, 122, 1230, 304) is completely covered by `center` (PACKED_ROIS[0]).
+        let center = PACKED_ROIS[0];
+        assert!(center.x1 <= 690 && center.y1 <= 122 && center.x2 >= 1230 && center.y2 >= 304);
     }
 }
