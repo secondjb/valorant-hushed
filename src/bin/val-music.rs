@@ -11,7 +11,9 @@ use tray_icon::menu::{
     CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
 };
 use tray_icon::{Icon, TrayIconBuilder};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT, VK_F10, VK_F9, VK_M,
@@ -34,6 +36,34 @@ use val_music::state_machine::GameState;
 const WM_MENU_EVENT: u32 = WM_APP + 1;
 const STATUS_REFRESH_MS: u32 = 1000;
 const TOGGLE_HOTKEY_ID: i32 = 1;
+const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\HushedValMusicPauserSingleInstance";
+
+struct SingleInstanceGuard(HANDLE);
+
+impl SingleInstanceGuard {
+    fn acquire(name: &str) -> Option<Self> {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 string; returned handle is owned by `SingleInstanceGuard`
+        // and closed immediately on duplicate or on `Drop`.
+        unsafe {
+            let handle = CreateMutexW(None, false, PCWSTR(wide.as_ptr())).ok()?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                return None;
+            }
+            Some(Self(handle))
+        }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        // SAFETY: Handle was created by `CreateMutexW` and is owned exclusively by `self`.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
 
 const GAME_MODES: &[(&str, &str)] = &[
     ("Competitive", "competitive"),
@@ -82,6 +112,9 @@ enum WorkerCommand {
 }
 
 fn main() {
+    let Some(_instance_guard) = SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX_NAME) else {
+        return;
+    };
     let _ = run_tray();
 }
 
@@ -724,4 +757,23 @@ fn build_tray_icon() -> anyhow::Result<Icon> {
     }
 
     Ok(Icon::from_rgba(rgba, SIZE as u32, SIZE as u32)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SingleInstanceGuard;
+
+    #[test]
+    fn single_instance_guard_blocks_second_acquire_until_dropped() {
+        let name = format!("Local\\HushedTestSingleInstance_{}", std::process::id());
+        let first = SingleInstanceGuard::acquire(&name);
+        assert!(first.is_some(), "first acquire should succeed");
+        assert!(
+            SingleInstanceGuard::acquire(&name).is_none(),
+            "second acquire while first is held should fail"
+        );
+        drop(first);
+        let third = SingleInstanceGuard::acquire(&name);
+        assert!(third.is_some(), "acquire after drop should succeed");
+    }
 }
