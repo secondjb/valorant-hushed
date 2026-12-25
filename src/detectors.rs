@@ -191,6 +191,7 @@ impl HudDetector {
         if self.is_flashed_or_obscured(f)
             || self.is_scoreboard_open(f)
             || self.is_buy_menu_open(f)
+            || self.is_megamap_open(f)
         {
             return RawDetection {
                 state: GameState::MenuOverlay,
@@ -310,7 +311,7 @@ impl HudDetector {
 
         let stats = banner_stats(f);
         stats.w_mid >= 0.48
-            && stats.w_top < 0.25
+            && (stats.w_top < 0.25 || (stats.w_mid - stats.w_bot) >= 0.40)
             && (stats.w_mid - stats.w_bot) >= 0.15
             && stats.h_trans >= 600
     }
@@ -492,6 +493,90 @@ impl HudDetector {
         total > 0 && (dark as f32) / (total as f32) >= 0.70
     }
 
+    pub fn is_megamap_open(&self, frame: &Frame) -> bool {
+        if !has_valid_dims(frame) {
+            return false;
+        }
+        let cf = canonicalize(frame);
+        let f = &*cf;
+
+        // Top-left minimap ROI: x=[40..360), y=[50..360).
+        // When megamap is open, the corner minimap is hidden.
+        let mm_x1 = 40usize.min(f.width as usize);
+        let mm_x2 = 360usize.min(f.width as usize);
+        let mm_y1 = 50usize.min(f.height as usize);
+        let mm_y2 = 360usize.min(f.height as usize);
+        if mm_x2 <= mm_x1 + 1 || mm_y2 <= mm_y1 + 1 {
+            return false;
+        }
+
+        let mut mm_white = 0usize;
+        let mut mm_edges = 0usize;
+        let mut mm_total = 0usize;
+        for y in mm_y1..mm_y2 {
+            for x in mm_x1..mm_x2 {
+                let px = px_at(f, x, y);
+                let (b, g, r) = (px[0], px[1], px[2]);
+                if r >= 210 && g >= 210 && b >= 210 {
+                    mm_white += 1;
+                }
+                if x + 1 < mm_x2 && y + 1 < mm_y2 {
+                    let l0 = bgra_luma(px);
+                    let lx = bgra_luma(px_at(f, x + 1, y));
+                    let ly = bgra_luma(px_at(f, x, y + 1));
+                    if (l0 - lx).abs() >= 35.0 || (l0 - ly).abs() >= 35.0 {
+                        mm_edges += 1;
+                    }
+                }
+                mm_total += 1;
+            }
+        }
+        if mm_total == 0 {
+            return false;
+        }
+        let mm_white_frac = (mm_white as f32) / (mm_total as f32);
+        let mm_edge_frac = (mm_edges as f32) / (mm_total as f32);
+        if mm_white_frac >= 0.001 || mm_edge_frac >= 0.025 {
+            return false;
+        }
+
+        // Center megamap ROI: x=[660..1260), y=[200..820).
+        let cm_x1 = 660usize.min(f.width as usize);
+        let cm_x2 = 1260usize.min(f.width as usize);
+        let cm_y1 = 200usize.min(f.height as usize);
+        let cm_y2 = 820usize.min(f.height as usize);
+        if cm_x2 <= cm_x1 || cm_y2 <= cm_y1 {
+            return false;
+        }
+
+        let mut cm_white = 0usize;
+        let mut cm_gray = 0usize;
+        let mut cm_total = 0usize;
+        for y in (cm_y1..cm_y2).step_by(2) {
+            for x in (cm_x1..cm_x2).step_by(2) {
+                let px = px_at(f, x, y);
+                let (b, g, r) = (px[0], px[1], px[2]);
+                let min_c = b.min(g).min(r);
+                let max_c = b.max(g).max(r);
+                let spread = max_c - min_c;
+                if r >= 210 && g >= 210 && b >= 210 && spread <= 35 {
+                    cm_white += 1;
+                }
+                let lum = bgra_luma(px);
+                if (45.0..=145.0).contains(&lum) && spread <= 22 {
+                    cm_gray += 1;
+                }
+                cm_total += 1;
+            }
+        }
+        if cm_total == 0 {
+            return false;
+        }
+        let cm_white_frac = (cm_white as f32) / (cm_total as f32);
+        let cm_gray_frac = (cm_gray as f32) / (cm_total as f32);
+        cm_white_frac >= 0.015 && cm_gray_frac >= 0.30
+    }
+
     pub fn is_flashed_or_obscured(&self, frame: &Frame) -> bool {
         if !has_valid_dims(frame) {
             return false;
@@ -562,8 +647,8 @@ impl HudDetector {
     }
 
     fn has_killed_by_panel(&self, f: &Frame) -> bool {
-        // Right-side "KILLED BY" / "COMBAT REPORT" card has a solid horizontal red killer-name bar.
-        // Caller checks is_buy_phase() first so a lingering BuyPhase Combat Report never looks dead.
+        // Right-side "KILLED BY" / "COMBAT REPORT" card has a thin solid crimson killer-name bar
+        // (12..=45 rows tall) directly above a dark translucent card.
         let x1 = 1515usize.min(f.width as usize);
         let x2 = 1895usize.min(f.width as usize);
         let y1 = 300usize.min(f.height as usize);
@@ -573,17 +658,46 @@ impl HudDetector {
         }
 
         let row_len = ((x2 - x1 + 1) / 2) as f32;
-        for y in (y1..y2).step_by(2) {
-            let mut red = 0usize;
-            for x in (x1..x2).step_by(2) {
-                let px = px_at(f, x, y);
-                let (b, g, r) = (px[0] as i32, px[1] as i32, px[2] as i32);
-                if r >= 150 && (r - g) >= 70 && (r - b) >= 40 {
-                    red += 1;
+        let mut run_start: Option<usize> = None;
+        let mut run_end = 0usize;
+
+        for y in y1..=y2 {
+            let is_crimson_row = if y < y2 {
+                let mut red = 0usize;
+                for x in (x1..x2).step_by(2) {
+                    let px = px_at(f, x, y);
+                    let (b, g, r) = (px[0] as i16, px[1] as i16, px[2] as i16);
+                    let gb = g - b;
+                    if r >= 200
+                        && g <= 120
+                        && b <= 130
+                        && (r - g) >= 110
+                        && (-35..=10).contains(&gb)
+                    {
+                        red += 1;
+                    }
                 }
-            }
-            if (red as f32) / row_len >= 0.85 {
-                return true;
+                (red as f32) / row_len >= 0.70
+            } else {
+                false
+            };
+
+            match (run_start, is_crimson_row) {
+                (None, true) => {
+                    run_start = Some(y);
+                    run_end = y;
+                }
+                (Some(_), true) => {
+                    run_end = y;
+                }
+                (Some(start), false) => {
+                    let run_h = run_end - start + 1;
+                    if (12..=45).contains(&run_h) && has_dark_card_below(f, run_end) {
+                        return true;
+                    }
+                    run_start = None;
+                }
+                (None, false) => {}
             }
         }
         false
@@ -591,7 +705,8 @@ impl HudDetector {
 
     fn has_hp_digits(&self, f: &Frame) -> bool {
         // Bottom-center HP digits strictly inside alive_hud.
-        // Low HP (<= 30) pulses pinkish-white behind a translucent red glow, lowering G/B below 220.
+        // Separate crisp white HP digits from low-HP crimson digits so bright glare/suppression
+        // behind the HP HUD never exceeds an upper pixel cap.
         let roi = norm_to_px(self.boxes.alive_hud, f.width, f.height);
         let x1 = 570usize.max(roi.x1);
         let x2 = 710usize.min(roi.x2);
@@ -601,20 +716,27 @@ impl HudDetector {
             return false;
         }
 
-        let mut digit_px = 0usize;
+        let mut white_px = 0usize;
+        let mut red_px = 0usize;
         for y in y1..y2 {
             for x in x1..x2 {
                 let px = px_at(f, x, y);
                 let (b, g, r) = (px[0], px[1], px[2]);
                 let min_c = b.min(g).min(r);
                 let max_c = b.max(g).max(r);
-                if (min_c >= 220 && (max_c - min_c) <= 25) || (r >= 200 && g >= 140 && b >= 140) {
-                    digit_px += 1;
+                if min_c >= 225 && (max_c - min_c) <= 25 {
+                    white_px += 1;
+                } else if r >= 190
+                    && g <= 135
+                    && (r as i16 - g as i16) >= 65
+                    && (r as i16 - b as i16) >= 65
+                {
+                    red_px += 1;
                 }
             }
         }
 
-        (150..=3500).contains(&digit_px)
+        white_px >= 150 || (80..=3500).contains(&red_px)
     }
 
     fn match_digit_slot(&self, f: &Frame, slot_x: usize, slot_y: usize) -> Option<(u32, f32)> {
@@ -692,6 +814,25 @@ impl HudDetector {
 
         Some((best_digit as u32, best_score))
     }
+}
+
+fn has_dark_card_below(f: &Frame, y_end: usize) -> bool {
+    let cx1 = 1530usize.min(f.width as usize);
+    let cx2 = 1880usize.min(f.width as usize);
+    let cy1 = (y_end + 4).min(f.height as usize);
+    let cy2 = (y_end + 64).min(f.height as usize);
+    if cx2 <= cx1 || cy2 <= cy1 {
+        return false;
+    }
+    let mut sum = 0.0f32;
+    let mut cnt = 0usize;
+    for y in (cy1..cy2).step_by(2) {
+        for x in (cx1..cx2).step_by(4) {
+            sum += bgra_luma(px_at(f, x, y));
+            cnt += 1;
+        }
+    }
+    cnt > 0 && (sum / (cnt as f32)) <= 105.0
 }
 
 struct BannerStats {
@@ -1009,5 +1150,101 @@ mod tests {
             px[3] = 255;
         }
         assert_eq!(det.analyze(&small).state, GameState::MenuOverlay);
+    }
+
+    #[test]
+    fn fixture_megamap_buy_phase() {
+        let det = detector();
+        let frame = load_fixture("megamap_buy_phase.png");
+        let res = det.analyze(&frame);
+        println!("megamap_buy_phase.png -> {:?}", res);
+        assert!(det.is_megamap_open(&frame));
+        assert_eq!(res.state, GameState::MenuOverlay);
+    }
+
+    #[test]
+    fn fixture_megamap_plus_scoreboard() {
+        let det = detector();
+        let frame = load_fixture("megamap_plus_scoreboard.png");
+        let res = det.analyze(&frame);
+        println!("megamap_plus_scoreboard.png -> {:?}", res);
+        assert!(det.is_megamap_open(&frame));
+        assert_eq!(res.state, GameState::MenuOverlay);
+    }
+
+    #[test]
+    fn fixture_suppressed_alive() {
+        let det = detector();
+        let frame = load_fixture("suppressed_alive.png");
+        let res = det.analyze(&frame);
+        println!("suppressed_alive.png -> {:?}", res);
+        assert!(!det.is_megamap_open(&frame));
+        assert!(det.is_alive(&frame));
+        assert_eq!(res.state, GameState::LiveAlive);
+    }
+
+    #[test]
+    fn fixture_breeze_orange_container_alive() {
+        let det = detector();
+        let frame = load_fixture("breeze_orange_container_alive.png");
+        let res = det.analyze(&frame);
+        println!("breeze_orange_container_alive.png -> {:?}", res);
+        assert!(!det.is_megamap_open(&frame));
+        assert!(!det.has_killed_by_panel(&frame));
+        assert!(det.is_alive(&frame));
+        assert_eq!(res.state, GameState::LiveAlive);
+    }
+
+    #[test]
+    fn fixture_breeze_sunlit_hp_alive() {
+        let det = detector();
+        let frame = load_fixture("breeze_sunlit_hp_alive.png");
+        let res = det.analyze(&frame);
+        println!("breeze_sunlit_hp_alive.png -> {:?}", res);
+        assert!(!det.is_megamap_open(&frame));
+        assert!(det.is_alive(&frame));
+        assert_eq!(res.state, GameState::SpikePlantedAlive);
+    }
+
+    #[test]
+    fn fixture_killed_by_real_dead() {
+        let det = detector();
+        let frame = load_fixture("killed_by_real_dead.png");
+        let res = det.analyze(&frame);
+        println!("killed_by_real_dead.png -> {:?}", res);
+        assert!(!det.is_megamap_open(&frame));
+        assert!(det.has_killed_by_panel(&frame));
+        assert!(!det.is_alive(&frame));
+        assert!(matches!(
+            res.state,
+            GameState::LiveDead | GameState::SpikePlantedDead
+        ));
+    }
+
+    #[test]
+    fn fixture_iso_magenta_alive() {
+        let det = detector();
+        let frame = load_fixture("iso_magenta_alive.png");
+        let res = det.analyze(&frame);
+        println!("iso_magenta_alive.png -> {:?}", res);
+        assert!(!det.is_megamap_open(&frame));
+        assert!(!det.has_killed_by_panel(&frame));
+        assert!(det.is_alive(&frame));
+        assert_eq!(res.state, GameState::LiveAlive);
+    }
+
+    #[test]
+    fn fixture_buy_phase_bright_wall() {
+        let det = detector();
+        let frame = load_fixture("buy_phase_bright_wall.png");
+        let s = banner_stats(&frame);
+        let res = det.analyze(&frame);
+        println!(
+            "buy_phase_bright_wall.png -> {:?} (w_top={:.3}, w_mid={:.3}, w_bot={:.3}, h_trans={})",
+            res, s.w_top, s.w_mid, s.w_bot, s.h_trans
+        );
+        assert!(!det.is_megamap_open(&frame));
+        assert!(det.is_buy_phase(&frame));
+        assert_eq!(res.state, GameState::BuyPhase);
     }
 }
