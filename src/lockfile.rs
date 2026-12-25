@@ -101,7 +101,22 @@ pub fn parse_valorant_presence(presences_json: &Value, my_puuid: &str) -> Option
 
     let session_loop_state = private_json
         .get("sessionLoopState")
-        .and_then(Value::as_str)?
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            private_json
+                .get("matchPresenceData")
+                .and_then(|m| m.get("sessionLoopState"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            private_json
+                .get("partyPresenceData")
+                .and_then(|p| p.get("partyOwnerSessionLoopState"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })?
         .to_string();
 
     let queue_id = private_json
@@ -355,6 +370,37 @@ mod tests {
         assert_eq!(parsed_no_queue.queue_id, "");
 
         assert!(parse_valorant_presence(&presences, "missing-puuid").is_none());
+
+        // Newer Riot Client presence nests both sessionLoopState and queueId under matchPresenceData.
+        let nested_payload = json!({
+            "isIdle": false,
+            "isValid": true,
+            "matchPresenceData": {
+                "gameScoreType": "Rounds",
+                "matchMap": "/Game/Maps/Triad/Triad",
+                "provisioningFlow": "Matchmaking",
+                "queueId": "swiftplay",
+                "sessionLoopState": "INGAME"
+            }
+        });
+        let nested_presences = json!({
+            "presences": [
+                {
+                    "puuid": "my-puuid",
+                    "product": "valorant",
+                    "private": STANDARD.encode(nested_payload.to_string())
+                }
+            ]
+        });
+        let parsed_nested = parse_valorant_presence(&nested_presences, "my-puuid")
+            .expect("nested matchPresenceData should decode");
+        assert_eq!(
+            parsed_nested,
+            PresenceInfo {
+                session_loop_state: "INGAME".to_string(),
+                queue_id: "swiftplay".to_string(),
+            }
+        );
     }
 
     #[test]
