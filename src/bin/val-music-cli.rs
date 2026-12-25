@@ -1,16 +1,20 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::thread;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
 
-use val_music::config::{AppConfig, HudBoxes};
+use val_music::capture::DxgiCapture;
+use val_music::config::{default_config_path, AppConfig, HudBoxes};
 use val_music::detectors::HudDetector;
 use val_music::frame::{Frame, FrameSource, NormRect};
-use val_music::media::{MediaController, MockMediaController};
+use val_music::lockfile::{GateStatus, RiotLockfileGate};
+use val_music::media::{GsmtcController, MediaController, MockMediaController};
+use val_music::runner::RuntimeLoop;
 use val_music::state_machine::{GameState, MusicAction, StateMachine};
 use val_music::video_source::FfmpegVideoSource;
 
@@ -56,6 +60,15 @@ enum Commands {
         /// Optional duration in seconds.
         #[arg(long)]
         duration_sec: Option<f64>,
+    },
+    /// Run live against Valorant (use --dry-run to log transitions without controlling media).
+    Run {
+        /// Log gate/state changes and intended media actions without pausing/resuming media.
+        #[arg(long)]
+        dry_run: bool,
+        /// Optional path to config JSON (defaults to %APPDATA%\ValMusicPauser\config.json).
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
 }
 
@@ -109,7 +122,83 @@ fn main() -> anyhow::Result<()> {
             start_sec,
             duration_sec,
         } => cmd_replay(video, ground_truth, dump_debug, fps, start_sec, duration_sec),
+        Commands::Run { dry_run, config } => cmd_run(dry_run, config),
     }
+}
+
+fn cmd_run(dry_run: bool, config_path: Option<PathBuf>) -> anyhow::Result<()> {
+    let path = config_path.unwrap_or_else(default_config_path);
+    let cfg = AppConfig::load_or_create(&path)?;
+    let detector = HudDetector::new(cfg.hud_boxes.clone())?;
+    let gate = RiotLockfileGate::default();
+    let media = GsmtcController::new(
+        cfg.preferred_media_apps.clone(),
+        cfg.ignored_media_apps.clone(),
+    );
+    let capture_factory = || -> anyhow::Result<Box<dyn FrameSource>> {
+        Ok(Box::new(DxgiCapture::new()?))
+    };
+
+    println!(
+        "[{}] Starting val-music-cli (dry_run={dry_run}, config={}, poll_hz={}, queues={:?}, preferred={:?})",
+        format_utc_hms(),
+        path.display(),
+        cfg.poll_hz,
+        cfg.allowed_queues,
+        cfg.preferred_media_apps
+    );
+
+    let mut runtime = RuntimeLoop::new(cfg, gate, detector, media, capture_factory, dry_run);
+    let start = Instant::now();
+    let mut prev_gate = GateStatus::Inactive;
+    let mut prev_state = GameState::Inactive;
+    println!(
+        "[{}] Gate={} State={:?} Action=None{}",
+        format_utc_hms(),
+        format_gate(&prev_gate),
+        prev_state,
+        if dry_run { " (dry-run)" } else { "" }
+    );
+
+    loop {
+        let sleep_dur = runtime.step(start.elapsed().as_secs_f64())?;
+        let status = runtime.status();
+        let action = runtime.last_action();
+
+        if status.gate != prev_gate || status.state != prev_state || action != MusicAction::None {
+            println!(
+                "[{}] Gate={} State={:?} Action={:?}{}",
+                format_utc_hms(),
+                format_gate(&status.gate),
+                status.state,
+                action,
+                if dry_run { " (dry-run)" } else { "" }
+            );
+            prev_gate = status.gate;
+            prev_state = status.state;
+        }
+
+        thread::sleep(sleep_dur);
+    }
+}
+
+fn format_gate(gate: &GateStatus) -> String {
+    match gate {
+        GateStatus::Inactive => "Inactive".to_string(),
+        GateStatus::UnfocusedHold { queue_id } => format!("UnfocusedHold({queue_id})"),
+        GateStatus::Active { queue_id } => format!("Active({queue_id})"),
+    }
+}
+
+fn format_utc_hms() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let h = (secs / 3600) % 24;
+    let m = (secs / 60) % 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
 }
 
 fn cmd_replay(

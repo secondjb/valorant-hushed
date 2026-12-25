@@ -1,0 +1,420 @@
+use std::time::Duration;
+
+use crate::config::AppConfig;
+use crate::detectors::HudDetector;
+use crate::frame::FrameSource;
+use crate::lockfile::{GateStatus, LockfileGate};
+use crate::media::MediaController;
+use crate::state_machine::{GameState, MusicAction, StateMachine};
+
+const SLEEP_DISABLED: Duration = Duration::from_secs(2);
+const SLEEP_INACTIVE: Duration = Duration::from_secs(5);
+const SLEEP_UNFOCUSED: Duration = Duration::from_secs(1);
+const SLEEP_CAPTURE_RETRY: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeStatus {
+    pub enabled: bool,
+    pub gate: GateStatus,
+    pub state: GameState,
+    pub we_paused: bool,
+}
+
+pub struct RuntimeLoop<G, M, F>
+where
+    G: LockfileGate,
+    M: MediaController,
+    F: FnMut() -> anyhow::Result<Box<dyn FrameSource>>,
+{
+    cfg: AppConfig,
+    gate: G,
+    detector: HudDetector,
+    sm: StateMachine,
+    media: M,
+    capture_factory: F,
+    capture: Option<Box<dyn FrameSource>>,
+    enabled: bool,
+    dry_run: bool,
+    last_gate: GateStatus,
+    last_action: MusicAction,
+    last_now_sec: f64,
+}
+
+impl<G, M, F> RuntimeLoop<G, M, F>
+where
+    G: LockfileGate,
+    M: MediaController,
+    F: FnMut() -> anyhow::Result<Box<dyn FrameSource>>,
+{
+    pub fn new(
+        cfg: AppConfig,
+        gate: G,
+        detector: HudDetector,
+        media: M,
+        capture_factory: F,
+        dry_run: bool,
+    ) -> Self {
+        let sm = StateMachine::new(
+            cfg.debounce_frames,
+            cfg.cooldown_sec,
+            cfg.pre_pause_buy_phase_sec,
+        );
+        Self {
+            cfg,
+            gate,
+            detector,
+            sm,
+            media,
+            capture_factory,
+            capture: None,
+            enabled: true,
+            dry_run,
+            last_gate: GateStatus::Inactive,
+            last_action: MusicAction::None,
+            last_now_sec: 0.0,
+        }
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.capture = None;
+            self.last_gate = GateStatus::Inactive;
+            let action = self.sm.on_gate_inactive(self.last_now_sec);
+            self.last_action = action;
+            if action == MusicAction::Resume && !self.dry_run {
+                let _ = self.media.resume_if_we_paused();
+            }
+        }
+    }
+
+    pub fn reload_config(&mut self, new_cfg: AppConfig) -> anyhow::Result<()> {
+        let new_detector = HudDetector::new(new_cfg.hud_boxes.clone())?;
+        let new_sm = StateMachine::new(
+            new_cfg.debounce_frames,
+            new_cfg.cooldown_sec,
+            new_cfg.pre_pause_buy_phase_sec,
+        );
+        if !self.dry_run && self.media.has_paused_sessions() {
+            let _ = self.media.resume_if_we_paused();
+        }
+        self.cfg = new_cfg;
+        self.detector = new_detector;
+        self.sm = new_sm;
+        self.capture = None;
+        self.last_gate = GateStatus::Inactive;
+        self.last_action = MusicAction::None;
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self) {
+        self.capture = None;
+        self.last_gate = GateStatus::Inactive;
+        let action = self.sm.on_gate_inactive(self.last_now_sec);
+        self.last_action = action;
+        if !self.dry_run && (action == MusicAction::Resume || self.media.has_paused_sessions()) {
+            let _ = self.media.resume_if_we_paused();
+        }
+    }
+
+    pub fn status(&self) -> RuntimeStatus {
+        let we_paused = if self.dry_run {
+            self.sm.is_music_paused_desired()
+        } else {
+            self.media.has_paused_sessions()
+        };
+        RuntimeStatus {
+            enabled: self.enabled,
+            gate: self.last_gate.clone(),
+            state: self.sm.current_state(),
+            we_paused,
+        }
+    }
+
+    pub fn last_action(&self) -> MusicAction {
+        self.last_action
+    }
+
+    pub fn config(&self) -> &AppConfig {
+        &self.cfg
+    }
+
+    pub fn step(&mut self, now_sec: f64) -> anyhow::Result<Duration> {
+        self.last_now_sec = now_sec;
+        self.last_action = MusicAction::None;
+
+        if !self.enabled {
+            self.capture = None;
+            self.last_gate = GateStatus::Inactive;
+            return Ok(SLEEP_DISABLED);
+        }
+
+        let gate = self.gate.poll(&self.cfg);
+        self.last_gate = gate.clone();
+
+        match gate {
+            GateStatus::Inactive => {
+                // Zero-resource idle: release DXGI device & staging buffers immediately.
+                self.capture = None;
+                let action = self.sm.on_gate_inactive(now_sec);
+                self.last_action = action;
+                if action == MusicAction::Resume && !self.dry_run {
+                    let _ = self.media.resume_if_we_paused();
+                }
+                Ok(SLEEP_INACTIVE)
+            }
+            GateStatus::UnfocusedHold { .. } => {
+                // Release capture while alt-tabbed without toggling music.
+                self.capture = None;
+                self.sm.on_unfocused_hold();
+                Ok(SLEEP_UNFOCUSED)
+            }
+            GateStatus::Active { .. } => {
+                if self.capture.is_none() {
+                    match (self.capture_factory)() {
+                        Ok(source) => self.capture = Some(source),
+                        Err(_) => return Ok(SLEEP_CAPTURE_RETRY),
+                    }
+                }
+
+                let frame_opt = match self.capture.as_mut() {
+                    Some(source) => match source.next_frame() {
+                        Ok(opt) => opt,
+                        Err(_) => {
+                            self.capture = None;
+                            return Ok(SLEEP_CAPTURE_RETRY);
+                        }
+                    },
+                    None => return Ok(SLEEP_CAPTURE_RETRY),
+                };
+
+                if let Some(frame) = frame_opt {
+                    let det = self.detector.analyze(&frame);
+                    let action = self.sm.update(det, now_sec);
+                    self.last_action = action;
+                    if !self.dry_run {
+                        match action {
+                            MusicAction::Pause => {
+                                let _ = self.media.pause();
+                            }
+                            MusicAction::Resume => {
+                                let _ = self.media.resume_if_we_paused();
+                            }
+                            MusicAction::None => {}
+                        }
+                    }
+                }
+
+                Ok(Duration::from_secs_f64(
+                    1.0 / (self.cfg.poll_hz.max(0.5) as f64),
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::frame::Frame;
+    use crate::media::MockMediaController;
+
+    struct SharedGate {
+        status: Arc<Mutex<GateStatus>>,
+    }
+
+    impl LockfileGate for SharedGate {
+        fn poll(&mut self, _cfg: &AppConfig) -> GateStatus {
+            self.status.lock().unwrap().clone()
+        }
+    }
+
+    struct CountingFrameSource {
+        frame: Frame,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl FrameSource for CountingFrameSource {
+        fn next_frame(&mut self) -> anyhow::Result<Option<Frame>> {
+            Ok(Some(self.frame.clone()))
+        }
+    }
+
+    impl Drop for CountingFrameSource {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn load_fixture_frame(name: &str) -> Frame {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join(name);
+        let img = image::open(&path)
+            .unwrap_or_else(|e| panic!("failed to load fixture {}: {e}", path.display()))
+            .to_rgba8();
+        let (width, height) = img.dimensions();
+        let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+        for px in img.pixels() {
+            bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+        Frame {
+            width,
+            height,
+            bgra,
+            timestamp_sec: 0.0,
+        }
+    }
+
+    #[test]
+    fn zero_capture_allocated_while_inactive_and_dropped_on_match_end() {
+        let cfg = AppConfig::default();
+        let detector = HudDetector::new(cfg.hud_boxes.clone()).unwrap();
+        let gate_state = Arc::new(Mutex::new(GateStatus::Inactive));
+        let gate = SharedGate {
+            status: Arc::clone(&gate_state),
+        };
+        let media = MockMediaController::new();
+        let allocs = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let live_frame = load_fixture_frame("live_alive.png");
+
+        let factory_allocs = Arc::clone(&allocs);
+        let factory_drops = Arc::clone(&drops);
+        let factory = move || -> anyhow::Result<Box<dyn FrameSource>> {
+            factory_allocs.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(CountingFrameSource {
+                frame: live_frame.clone(),
+                drops: Arc::clone(&factory_drops),
+            }))
+        };
+
+        let mut runner = RuntimeLoop::new(cfg, gate, detector, media, factory, false);
+
+        // Idle -> 0 allocations, 5s sleep.
+        assert_eq!(runner.step(0.0).unwrap(), Duration::from_secs(5));
+        assert_eq!(runner.step(5.0).unwrap(), Duration::from_secs(5));
+        assert_eq!(allocs.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(runner.status().gate, GateStatus::Inactive);
+        assert!(!runner.status().we_paused);
+
+        // Enter Active competitive match -> 1 allocation, 250ms sleep, pauses after 2 frames.
+        *gate_state.lock().unwrap() = GateStatus::Active {
+            queue_id: "competitive".to_string(),
+        };
+        assert_eq!(runner.step(10.0).unwrap(), Duration::from_millis(250));
+        assert_eq!(allocs.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert!(!runner.status().we_paused);
+
+        assert_eq!(runner.step(10.25).unwrap(), Duration::from_millis(250));
+        assert_eq!(allocs.load(Ordering::SeqCst), 1);
+        assert_eq!(runner.status().state, GameState::LiveAlive);
+        assert!(runner.status().we_paused);
+        assert_eq!(runner.last_action(), MusicAction::Pause);
+
+        // Return to Inactive -> immediate drop + resume_if_we_paused + 5s sleep.
+        *gate_state.lock().unwrap() = GateStatus::Inactive;
+        assert_eq!(runner.step(11.0).unwrap(), Duration::from_secs(5));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(!runner.status().we_paused);
+        assert_eq!(runner.status().state, GameState::Inactive);
+        assert_eq!(runner.last_action(), MusicAction::Resume);
+        assert_eq!(runner.media.actions, vec![true, false]);
+    }
+
+    #[test]
+    fn unfocused_hold_drops_capture_without_toggling_music() {
+        let cfg = AppConfig::default();
+        let detector = HudDetector::new(cfg.hud_boxes.clone()).unwrap();
+        let gate_state = Arc::new(Mutex::new(GateStatus::Active {
+            queue_id: "competitive".to_string(),
+        }));
+        let gate = SharedGate {
+            status: Arc::clone(&gate_state),
+        };
+        let media = MockMediaController::new();
+        let allocs = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let live_frame = load_fixture_frame("live_alive.png");
+
+        let factory_allocs = Arc::clone(&allocs);
+        let factory_drops = Arc::clone(&drops);
+        let factory = move || -> anyhow::Result<Box<dyn FrameSource>> {
+            factory_allocs.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(CountingFrameSource {
+                frame: live_frame.clone(),
+                drops: Arc::clone(&factory_drops),
+            }))
+        };
+
+        let mut runner = RuntimeLoop::new(cfg, gate, detector, media, factory, false);
+
+        // Confirm LiveAlive and pause music.
+        assert_eq!(runner.step(0.0).unwrap(), Duration::from_millis(250));
+        assert_eq!(runner.step(0.25).unwrap(), Duration::from_millis(250));
+        assert_eq!(allocs.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert!(runner.status().we_paused);
+        assert_eq!(runner.media.actions, vec![true]);
+
+        // Alt-Tab -> drops capture, sleeps 1s, does NOT resume music.
+        *gate_state.lock().unwrap() = GateStatus::UnfocusedHold {
+            queue_id: "competitive".to_string(),
+        };
+        assert_eq!(runner.step(1.0).unwrap(), Duration::from_secs(1));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(runner.status().we_paused);
+        assert_eq!(runner.status().state, GameState::LiveAlive);
+        assert_eq!(runner.media.actions, vec![true]);
+
+        // Refocus -> cleanly re-acquires capture.
+        *gate_state.lock().unwrap() = GateStatus::Active {
+            queue_id: "competitive".to_string(),
+        };
+        assert_eq!(runner.step(2.0).unwrap(), Duration::from_millis(250));
+        assert_eq!(allocs.load(Ordering::SeqCst), 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(runner.status().we_paused);
+    }
+
+    #[test]
+    fn disabling_drops_capture_and_resumes_music() {
+        let cfg = AppConfig::default();
+        let detector = HudDetector::new(cfg.hud_boxes.clone()).unwrap();
+        let gate_state = Arc::new(Mutex::new(GateStatus::Active {
+            queue_id: "swiftplay".to_string(),
+        }));
+        let gate = SharedGate {
+            status: Arc::clone(&gate_state),
+        };
+        let media = MockMediaController::new();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let live_frame = load_fixture_frame("live_alive.png");
+
+        let factory_drops = Arc::clone(&drops);
+        let factory = move || -> anyhow::Result<Box<dyn FrameSource>> {
+            Ok(Box::new(CountingFrameSource {
+                frame: live_frame.clone(),
+                drops: Arc::clone(&factory_drops),
+            }))
+        };
+
+        let mut runner = RuntimeLoop::new(cfg, gate, detector, media, factory, false);
+        let _ = runner.step(0.0).unwrap();
+        let _ = runner.step(0.25).unwrap();
+        assert!(runner.status().we_paused);
+
+        runner.set_enabled(false);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(!runner.status().enabled);
+        assert!(!runner.status().we_paused);
+        assert_eq!(runner.media.actions, vec![true, false]);
+        assert_eq!(runner.step(1.0).unwrap(), Duration::from_secs(2));
+    }
+}

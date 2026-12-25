@@ -4,5 +4,6 @@ pub mod detectors;
 pub mod frame;
 pub mod lockfile;
 pub mod media;
+pub mod runner;
 pub mod state_machine;
 pub mod video_source;

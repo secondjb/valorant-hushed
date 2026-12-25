@@ -7,6 +7,10 @@ edition = "2021"
 path = "src/lib.rs"
 
 [[bin]]
+name = "val-music"
+path = "src/bin/val-music.rs"
+
+[[bin]]
 name = "val-music-cli"
 path = "src/bin/val-music-cli.rs"
 
@@ -14,7 +18,7 @@ path = "src/bin/val-music-cli.rs"
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["png"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
