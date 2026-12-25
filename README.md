@@ -18,8 +18,9 @@ Lightweight, silent in your system tray — no game memory reading, hooks, or DL
 
 **Requirements:** Windows 10 or 11, Valorant set to **Windowed Fullscreen** (`16:9`).
 
-1. Download **`val-music.exe`** from the latest release.
-2. Double-click it. It runs quietly in your system tray (bottom-right taskbar).
+1. Download **`val-music.exe`** from the [latest release](https://github.com/secondjb/valorant-hushed/releases).
+2. Double-click it to run. It sits quietly in your system tray (bottom-right taskbar).
+   - *Windows SmartScreen may show an "untrusted app" warning because we don't pay for a Windows code-signing certificate — click **More info** → **Run anyway**.*
 3. Right-click the tray icon to configure everything:
    - **Enabled** — turn Hushed on or off
    - **Pause Timing** — `5s`, `3s`, `1s`, or `0s` (barrier drop) before the round starts
