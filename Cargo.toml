@@ -6,6 +6,10 @@ edition = "2021"
 [lib]
 path = "src/lib.rs"
 
+[[bin]]
+name = "val-music-cli"
+path = "src/bin/val-music-cli.rs"
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"

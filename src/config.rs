@@ -18,13 +18,15 @@ pub struct HudBoxes {
 
 impl Default for HudBoxes {
     fn default() -> Self {
+        // Calibrated against 4K Insights Capture footage downscaled to 1920x1080.
         Self {
-            top_timer: NormRect::new(0.46, 0.015, 0.54, 0.075),
-            buy_phase_banner: NormRect::new(0.38, 0.14, 0.62, 0.24),
-            round_end_banner: NormRect::new(0.30, 0.15, 0.70, 0.30),
-            alive_hud: NormRect::new(0.30, 0.86, 0.70, 0.99),
-            spectator_banner: NormRect::new(0.35, 0.76, 0.65, 0.96),
-            scoreboard_overlay: NormRect::new(0.20, 0.20, 0.80, 0.80),
+            top_timer: NormRect::new(0.468, 0.015, 0.532, 0.075),
+            buy_phase_banner: NormRect::new(0.415, 0.115, 0.585, 0.270),
+            round_end_banner: NormRect::new(0.360, 0.115, 0.640, 0.280),
+            alive_hud: NormRect::new(0.280, 0.893, 0.720, 0.998),
+            // Bottom-left teammate portrait + "< [mouse] > SWITCH PLAYER" card.
+            spectator_banner: NormRect::new(0.012, 0.725, 0.160, 0.820),
+            scoreboard_overlay: NormRect::new(0.295, 0.296, 0.705, 0.708),
         }
     }
 }
