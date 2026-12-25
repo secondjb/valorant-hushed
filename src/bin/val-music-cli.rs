@@ -8,7 +8,7 @@ use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
 
-use val_music::capture::DxgiCapture;
+use val_music::capture::{format_dxgi_format, DxgiCapture};
 use val_music::config::{default_config_path, AppConfig, HudBoxes};
 use val_music::detectors::HudDetector;
 use val_music::frame::{Frame, FrameSource, NormRect};
@@ -70,6 +70,14 @@ enum Commands {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Capture a single live frame via DxgiCapture and print diagnostics + detector results.
+    Snapshot {
+        /// Output PNG path (e.g. debug_crops/live_snapshot.png).
+        out: PathBuf,
+        /// Optional path to config JSON (defaults to %APPDATA%\ValMusicPauser\config.json).
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -123,7 +131,80 @@ fn main() -> anyhow::Result<()> {
             duration_sec,
         } => cmd_replay(video, ground_truth, dump_debug, fps, start_sec, duration_sec),
         Commands::Run { dry_run, config } => cmd_run(dry_run, config),
+        Commands::Snapshot { out, config } => cmd_snapshot(out, config),
     }
+}
+
+fn cmd_snapshot(out: PathBuf, config_path: Option<PathBuf>) -> anyhow::Result<()> {
+    let path = config_path.unwrap_or_else(default_config_path);
+    let cfg = AppConfig::load_or_create(&path)?;
+    let detector = HudDetector::new(cfg.hud_boxes.clone())?;
+
+    let mut capture = DxgiCapture::new()?;
+    let snap = capture.capture_snapshot()?;
+
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create output dir {}", parent.display()))?;
+    }
+    snap.frame.save_png(&out)?;
+
+    println!("=== Live DXGI Snapshot ===");
+    println!("Saved: {}", out.display());
+    println!("Adapter: {}", snap.adapter_name);
+    println!("Selected output index: {}", snap.selected_output_index);
+    println!("Outputs ({}):", snap.outputs.len());
+    for o in &snap.outputs {
+        println!(
+            "  [{}] {} attached={} rect=({},{})-({},{}) fg_monitor={} sdr_white_level={:?} sdr_white_scale={:?}",
+            o.index,
+            o.device_name,
+            o.attached_to_desktop,
+            o.rect.0,
+            o.rect.1,
+            o.rect.2,
+            o.rect.3,
+            o.is_foreground_monitor,
+            o.sdr_white_level,
+            o.sdr_white_scale
+        );
+    }
+    println!(
+        "Raw frame: {}x{} format={} sdr_white_scale_used={:?}",
+        snap.raw_width,
+        snap.raw_height,
+        format_dxgi_format(snap.format),
+        snap.sdr_white_scale_used
+    );
+    if let Some(st) = &snap.fp16_stats {
+        println!(
+            "FP16 linear stats (n={}): min={:.4} p10={:.4} p50={:.4} p90={:.4} p99={:.4} max={:.4} gt1={:.2}% neg={:.2}% nan={}",
+            st.sample_count,
+            st.min,
+            st.p10,
+            st.p50,
+            st.p90,
+            st.p99,
+            st.max,
+            st.gt1_frac * 100.0,
+            st.neg_frac * 100.0,
+            st.nan_count
+        );
+    }
+
+    let f = &snap.frame;
+    println!("=== HudDetector Sub-Results (1080p) ===");
+    println!("  is_flashed_or_obscured = {}", detector.is_flashed_or_obscured(f));
+    println!("  is_scoreboard_open     = {}", detector.is_scoreboard_open(f));
+    println!("  is_buy_menu_open       = {}", detector.is_buy_menu_open(f));
+    println!("  is_round_end           = {}", detector.is_round_end(f));
+    println!("  is_buy_phase           = {}", detector.is_buy_phase(f));
+    println!("  is_spike_planted       = {}", detector.is_spike_planted(f));
+    println!("  detect_timer_seconds   = {:?}", detector.detect_timer_seconds(f));
+    println!("  is_alive               = {}", detector.is_alive(f));
+    println!("  analyze()              = {:?}", detector.analyze(f));
+
+    Ok(())
 }
 
 fn cmd_run(dry_run: bool, config_path: Option<PathBuf>) -> anyhow::Result<()> {

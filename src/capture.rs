@@ -3,6 +3,12 @@ use std::time::Instant;
 
 use anyhow::{bail, Context};
 use windows::core::Interface;
+use windows::Win32::Devices::Display::{
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+};
 use windows::Win32::Foundation::{HMODULE, S_OK};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -18,6 +24,11 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT,
     DXGI_OUTDUPL_FRAME_INFO,
 };
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    MONITOR_DEFAULTTOPRIMARY,
+};
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 use crate::frame::{Frame, FrameSource};
 
@@ -58,32 +69,58 @@ pub fn f16_to_f32(bits: u16) -> f32 {
 }
 
 #[inline]
-fn sanitize_scrgb(raw: f32) -> f32 {
-    if raw.is_nan() || raw <= 0.0 {
-        0.0
-    } else if raw.is_infinite() || raw > 1.0 {
-        // Clamp HDR specular peaks above SDR white (1.0 scRGB) so SDR colors
-        // remain faithful (1.0 -> 255) and highlights never overflow.
-        1.0
+fn normalize_sdr_white_scale(sdr_white_scale: f32) -> f32 {
+    if sdr_white_scale.is_finite() && (0.5..=20.0).contains(&sdr_white_scale) {
+        sdr_white_scale
     } else {
-        raw
+        1.0
     }
 }
 
 #[inline]
-fn linear_to_srgb_u8(raw: f32) -> u8 {
-    let c = sanitize_scrgb(raw);
-    let srgb = if c <= 0.0031308 {
-        12.92 * c
+fn sanitize_scrgb(raw: f32, sdr_white_scale: f32) -> f32 {
+    if raw.is_nan() || raw <= 0.0 {
+        0.0
+    } else if raw.is_infinite() {
+        1.0
     } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
+        let scale = normalize_sdr_white_scale(sdr_white_scale);
+        let scaled = raw / scale;
+        if scaled >= 1.0 {
+            // Clamp HDR specular peaks above SDR white (1.0 after dividing by sdr_white_scale)
+            // so SDR colors remain faithful and highlights never overflow.
+            1.0
+        } else {
+            scaled
+        }
+    }
+}
+
+#[inline]
+fn linear01_to_srgb_u8(c: f32) -> u8 {
+    let clamped = c.clamp(0.0, 1.0);
+    let srgb = if clamped <= 0.0031308 {
+        12.92 * clamped
+    } else {
+        1.055 * clamped.powf(1.0 / 2.4) - 0.055
     };
     (srgb * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
+#[inline]
+fn linear_to_srgb_u8(raw: f32, sdr_white_scale: f32) -> u8 {
+    linear01_to_srgb_u8(sanitize_scrgb(raw, sdr_white_scale))
+}
+
 /// Converts a tightly packed linear scRGB FP16 RGBA buffer (`[R, G, B, A]` per
-/// pixel as `u16` bits) to SDR 8-bit `BGRA` (`[B, G, R, 255]`).
-pub fn tonemap_fp16_to_bgra8(fp16_rgba: &[u16], width: u32, height: u32) -> Vec<u8> {
+/// pixel as `u16` bits) to SDR 8-bit `BGRA` (`[B, G, R, 255]`), dividing linear
+/// scRGB values by `sdr_white_scale` (from `DISPLAYCONFIG_SDR_WHITE_LEVEL / 1000.0`).
+pub fn tonemap_fp16_to_bgra8_with_sdr_white(
+    fp16_rgba: &[u16],
+    width: u32,
+    height: u32,
+    sdr_white_scale: f32,
+) -> Vec<u8> {
     let pixel_count = (width as usize).saturating_mul(height as usize);
     let required_u16 = pixel_count.saturating_mul(4);
     assert!(
@@ -95,14 +132,20 @@ pub fn tonemap_fp16_to_bgra8(fp16_rgba: &[u16], width: u32, height: u32) -> Vec<
         height
     );
 
+    let scale = normalize_sdr_white_scale(sdr_white_scale);
     let mut out = Vec::with_capacity(required_u16);
     for px in fp16_rgba[..required_u16].chunks_exact(4) {
-        let r = linear_to_srgb_u8(f16_to_f32(px[0]));
-        let g = linear_to_srgb_u8(f16_to_f32(px[1]));
-        let b = linear_to_srgb_u8(f16_to_f32(px[2]));
+        let r = linear_to_srgb_u8(f16_to_f32(px[0]), scale);
+        let g = linear_to_srgb_u8(f16_to_f32(px[1]), scale);
+        let b = linear_to_srgb_u8(f16_to_f32(px[2]), scale);
         out.extend_from_slice(&[b, g, r, 255]);
     }
     out
+}
+
+/// Converts a tightly packed linear scRGB FP16 RGBA buffer assuming `sdr_white_scale = 1.0`.
+pub fn tonemap_fp16_to_bgra8(fp16_rgba: &[u16], width: u32, height: u32) -> Vec<u8> {
+    tonemap_fp16_to_bgra8_with_sdr_white(fp16_rgba, width, height, 1.0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +169,218 @@ pub fn classify_acquire_hresult(hr: i32) -> AcquireOutcome {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct OutputDiag {
+    pub index: u32,
+    pub device_name: String,
+    pub attached_to_desktop: bool,
+    pub rect: (i32, i32, i32, i32),
+    pub is_foreground_monitor: bool,
+    pub sdr_white_level: Option<u32>,
+    pub sdr_white_scale: Option<f32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Fp16Stats {
+    pub sample_count: usize,
+    pub min: f32,
+    pub p10: f32,
+    pub p50: f32,
+    pub p90: f32,
+    pub p99: f32,
+    pub max: f32,
+    pub gt1_frac: f32,
+    pub neg_frac: f32,
+    pub nan_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CaptureSnapshot {
+    pub frame: Frame,
+    pub adapter_name: String,
+    pub outputs: Vec<OutputDiag>,
+    pub selected_output_index: u32,
+    pub raw_width: u32,
+    pub raw_height: u32,
+    pub format: DXGI_FORMAT,
+    pub fp16_stats: Option<Fp16Stats>,
+    pub sdr_white_scale_used: Option<f32>,
+}
+
+pub fn format_dxgi_format(fmt: DXGI_FORMAT) -> String {
+    if fmt == DXGI_FORMAT_B8G8R8A8_UNORM {
+        "DXGI_FORMAT_B8G8R8A8_UNORM".to_string()
+    } else if fmt == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        "DXGI_FORMAT_R16G16B16A16_FLOAT".to_string()
+    } else {
+        format!("DXGI_FORMAT({})", fmt.0)
+    }
+}
+
+fn wide_zstr_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+fn query_sdr_white_levels() -> Vec<(String, u32, f32)> {
+    let mut results = Vec::new();
+    let mut path_count = 0u32;
+    let mut mode_count = 0u32;
+    // SAFETY: Valid pointers for GetDisplayConfigBufferSizes.
+    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) }
+        != windows::Win32::Foundation::ERROR_SUCCESS
+    {
+        return results;
+    }
+
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+    // SAFETY: Buffers sized by GetDisplayConfigBufferSizes.
+    if unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+    } != windows::Win32::Foundation::ERROR_SUCCESS
+    {
+        return results;
+    }
+
+    for path in &paths[..path_count as usize] {
+        let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+        src_name.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+            size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+            adapterId: path.sourceInfo.adapterId,
+            id: path.sourceInfo.id,
+        };
+        // SAFETY: Header type and size match struct.
+        let src_ok = unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) } == 0;
+        let gdi_name = if src_ok {
+            wide_zstr_to_string(&src_name.viewGdiDeviceName)
+        } else {
+            String::new()
+        };
+
+        let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+        white.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+            size: std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+            adapterId: path.targetInfo.adapterId,
+            id: path.targetInfo.id,
+        };
+        // SAFETY: Header type and size match struct.
+        let white_ok = unsafe { DisplayConfigGetDeviceInfo(&mut white.header) } == 0;
+        if white_ok && !gdi_name.is_empty() {
+            let level = white.SDRWhiteLevel;
+            results.push((gdi_name, level, level as f32 / 1000.0));
+        }
+    }
+
+    results
+}
+
+fn foreground_monitor_name() -> Option<(HMONITOR, String)> {
+    // SAFETY: Standard Win32 monitor query on foreground window.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+        if hmon.0.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _).as_bool() {
+            Some((hmon, wide_zstr_to_string(&info.szDevice)))
+        } else {
+            None
+        }
+    }
+}
+
+fn compute_fp16_stats(raw_bytes: &[u8], row_pitch: usize, width: u32, height: u32) -> Fp16Stats {
+    let mut vals: Vec<f32> = Vec::new();
+    let mut gt1 = 0usize;
+    let mut neg = 0usize;
+    let mut nans = 0usize;
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+
+    let step_y = ((height / 135).max(1)) as usize;
+    let step_x = ((width / 240).max(1)) as usize;
+
+    for y in (0..height as usize).step_by(step_y) {
+        let row_start = y * row_pitch;
+        let row = &raw_bytes[row_start..row_start + (width as usize) * 8];
+        for x in (0..width as usize).step_by(step_x) {
+            let off = x * 8;
+            for c in 0..3 {
+                let bits = u16::from_ne_bytes([row[off + c * 2], row[off + c * 2 + 1]]);
+                let v = f16_to_f32(bits);
+                if v.is_nan() {
+                    nans += 1;
+                    continue;
+                }
+                if v < 0.0 {
+                    neg += 1;
+                }
+                if v > 1.0 {
+                    gt1 += 1;
+                }
+                if v < min_v {
+                    min_v = v;
+                }
+                if v > max_v {
+                    max_v = v;
+                }
+                vals.push(v);
+            }
+        }
+    }
+
+    let n = vals.len();
+    if n == 0 {
+        return Fp16Stats {
+            sample_count: 0,
+            min: 0.0,
+            p10: 0.0,
+            p50: 0.0,
+            p90: 0.0,
+            p99: 0.0,
+            max: 0.0,
+            gt1_frac: 0.0,
+            neg_frac: 0.0,
+            nan_count: nans,
+        };
+    }
+
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let pct = |p: f32| -> f32 {
+        let idx = ((n - 1) as f32 * p).round() as usize;
+        vals[idx.min(n - 1)]
+    };
+
+    Fp16Stats {
+        sample_count: n,
+        min: min_v,
+        p10: pct(0.10),
+        p50: pct(0.50),
+        p90: pct(0.90),
+        p99: pct(0.99),
+        max: max_v,
+        gt1_frac: gt1 as f32 / n as f32,
+        neg_frac: neg as f32 / n as f32,
+        nan_count: nans,
+    }
+}
+
 /// Live DXGI Desktop Duplication capture supporting dynamic HDR (FP16 scRGB) and
 /// SDR (`B8G8R8A8_UNORM`) desktop surfaces, normalized to canonical `1920x1080` BGRA8.
 ///
@@ -140,6 +395,8 @@ pub struct DxgiCapture {
     last_frame: Option<Frame>,
     start_instant: Instant,
     acquire_timeout_ms: u32,
+    selected_output_index: u32,
+    sdr_white_scale: f32,
 }
 
 // SAFETY: `DxgiCapture` owns its D3D11/DXGI interfaces exclusively and only uses
@@ -179,9 +436,142 @@ impl DxgiCapture {
             last_frame: None,
             start_instant: Instant::now(),
             acquire_timeout_ms: DEFAULT_ACQUIRE_TIMEOUT_MS,
+            selected_output_index: 0,
+            sdr_white_scale: 1.0,
         };
         capture.reacquire()?;
         Ok(capture)
+    }
+
+    pub fn capture_snapshot(&mut self) -> anyhow::Result<CaptureSnapshot> {
+        let dxgi_device: IDXGIDevice = self
+            .device
+            .cast()
+            .context("failed to query IDXGIDevice from D3D11 device")?;
+        // SAFETY: Valid DXGI device interface.
+        let adapter: IDXGIAdapter = unsafe {
+            dxgi_device
+                .GetAdapter()
+                .context("IDXGIDevice::GetAdapter failed")?
+        };
+        let adapter_name = unsafe {
+            adapter
+                .GetDesc()
+                .map(|d| wide_zstr_to_string(&d.Description))
+                .unwrap_or_else(|_| "<unknown>".to_string())
+        };
+        let fg_mon = foreground_monitor_name();
+        let sdr_levels = query_sdr_white_levels();
+
+        let mut outputs = Vec::new();
+        let mut idx = 0u32;
+        while let Ok(output) = unsafe { adapter.EnumOutputs(idx) } {
+            if let Ok(desc) = unsafe { output.GetDesc() } {
+                let device_name = wide_zstr_to_string(&desc.DeviceName);
+                let is_fg = fg_mon
+                    .as_ref()
+                    .is_some_and(|(hmon, name)| *hmon == desc.Monitor || name == &device_name);
+                let white_entry = sdr_levels.iter().find(|(n, _, _)| n == &device_name);
+                outputs.push(OutputDiag {
+                    index: idx,
+                    device_name,
+                    attached_to_desktop: desc.AttachedToDesktop.as_bool(),
+                    rect: (
+                        desc.DesktopCoordinates.left,
+                        desc.DesktopCoordinates.top,
+                        desc.DesktopCoordinates.right,
+                        desc.DesktopCoordinates.bottom,
+                    ),
+                    is_foreground_monitor: is_fg,
+                    sdr_white_level: white_entry.map(|(_, l, _)| *l),
+                    sdr_white_scale: white_entry.map(|(_, _, s)| *s),
+                });
+            }
+            idx += 1;
+        }
+
+        let Some(duplication) = self.duplication.clone() else {
+            bail!("duplication not initialized");
+        };
+
+        let mut acquired = false;
+        let mut staging_info = None;
+        for _ in 0..20 {
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource: Option<IDXGIResource> = None;
+            let acquire_res = unsafe { duplication.AcquireNextFrame(250, &mut frame_info, &mut resource) };
+            let hr = match acquire_res {
+                Ok(()) => S_OK.0,
+                Err(ref err) => err.code().0,
+            };
+            match classify_acquire_hresult(hr) {
+                AcquireOutcome::TimeoutReuseLast => continue,
+                AcquireOutcome::AccessLostReacquire => {
+                    self.reacquire()?;
+                    continue;
+                }
+                AcquireOutcome::Fatal => {
+                    if let Err(err) = acquire_res {
+                        return Err(err).context("AcquireNextFrame failed in snapshot");
+                    }
+                    bail!("AcquireNextFrame failed in snapshot: 0x{hr:08X}");
+                }
+                AcquireOutcome::FrameReady => {
+                    let resource = resource.context("AcquireNextFrame returned null resource")?;
+                    let src_tex: ID3D11Texture2D = resource.cast()?;
+                    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { src_tex.GetDesc(&mut src_desc) };
+                    let staging =
+                        self.ensure_staging(src_desc.Width, src_desc.Height, src_desc.Format)?;
+                    unsafe { self.context.CopyResource(&staging, &src_tex) };
+                    let _ = unsafe { duplication.ReleaseFrame() };
+                    if frame_info.LastPresentTime == 0 {
+                        continue;
+                    }
+                    staging_info = Some((staging, src_desc.Width, src_desc.Height, src_desc.Format));
+                    acquired = true;
+                    break;
+                }
+            }
+        }
+
+        if !acquired {
+            bail!("timed out waiting for a live desktop frame");
+        }
+
+        let (staging, width, height, format) = staging_info.unwrap();
+        let fp16_stats = if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                self.context
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .context("Map failed for FP16 stats")?;
+            }
+            let row_pitch = mapped.RowPitch as usize;
+            let total_bytes = row_pitch * (height as usize);
+            let raw_bytes = unsafe { slice::from_raw_parts(mapped.pData as *const u8, total_bytes) };
+            let stats = compute_fp16_stats(raw_bytes, row_pitch, width, height);
+            unsafe { self.context.Unmap(&staging, 0) };
+            Some(stats)
+        } else {
+            None
+        };
+
+        let timestamp_sec = self.start_instant.elapsed().as_secs_f64();
+        let frame = self.read_staging_to_1080p(&staging, width, height, format, timestamp_sec)?;
+
+        Ok(CaptureSnapshot {
+            frame,
+            adapter_name,
+            outputs,
+            selected_output_index: self.selected_output_index,
+            raw_width: width,
+            raw_height: height,
+            format,
+            fp16_stats,
+            sdr_white_scale_used: (format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+                .then_some(self.sdr_white_scale),
+        })
     }
 
     fn reacquire(&mut self) -> anyhow::Result<()> {
@@ -200,12 +590,56 @@ impl DxgiCapture {
                 .GetAdapter()
                 .context("IDXGIDevice::GetAdapter failed")?
         };
-        // SAFETY: Primary output index 0.
-        let output: IDXGIOutput = unsafe {
-            adapter
-                .EnumOutputs(0)
-                .context("IDXGIAdapter::EnumOutputs(0) failed")?
+
+        let fg_mon = foreground_monitor_name();
+        let mut fallback: Option<(u32, IDXGIOutput, String)> = None;
+        let mut selected: Option<(u32, IDXGIOutput, String)> = None;
+        let mut idx = 0u32;
+        // SAFETY: Enumerates DXGI outputs until DXGI_ERROR_NOT_FOUND.
+        while let Ok(candidate) = unsafe { adapter.EnumOutputs(idx) } {
+            if let Ok(desc) = unsafe { candidate.GetDesc() } {
+                let device_name = wide_zstr_to_string(&desc.DeviceName);
+                let attached = desc.AttachedToDesktop.as_bool();
+                if attached && fallback.is_none() {
+                    fallback = Some((idx, candidate.clone(), device_name.clone()));
+                }
+                if attached
+                    && fg_mon
+                        .as_ref()
+                        .is_some_and(|(hmon, name)| *hmon == desc.Monitor || name == &device_name)
+                {
+                    selected = Some((idx, candidate, device_name));
+                    break;
+                }
+            }
+            idx += 1;
+        }
+
+        let (output_idx, output, device_name) = match selected.or(fallback) {
+            Some(entry) => entry,
+            None => {
+                // SAFETY: Primary output index 0 fallback.
+                let out = unsafe {
+                    adapter
+                        .EnumOutputs(0)
+                        .context("IDXGIAdapter::EnumOutputs(0) failed")?
+                };
+                let name = unsafe {
+                    out.GetDesc()
+                        .map(|d| wide_zstr_to_string(&d.DeviceName))
+                        .unwrap_or_default()
+                };
+                (0, out, name)
+            }
         };
+
+        let sdr_levels = query_sdr_white_levels();
+        self.sdr_white_scale = sdr_levels
+            .iter()
+            .find(|(n, _, _)| n == &device_name)
+            .map(|(_, _, s)| normalize_sdr_white_scale(*s))
+            .unwrap_or(1.0);
+        self.selected_output_index = output_idx;
 
         let supported_formats = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
         let duplication = match output.cast::<IDXGIOutput5>() {
@@ -322,6 +756,7 @@ impl DxgiCapture {
                     Ok(tonemap_and_downsample_fp16_4k_to_1080p(
                         raw_bytes,
                         row_pitch,
+                        self.sdr_white_scale,
                         timestamp_sec,
                     ))
                 } else {
@@ -335,7 +770,12 @@ impl DxgiCapture {
                             packed.push(u16::from_ne_bytes([chunk[0], chunk[1]]));
                         }
                     }
-                    let bgra = tonemap_fp16_to_bgra8(&packed, width, height);
+                    let bgra = tonemap_fp16_to_bgra8_with_sdr_white(
+                        &packed,
+                        width,
+                        height,
+                        self.sdr_white_scale,
+                    );
                     let frame = Frame {
                         width,
                         height,
@@ -391,8 +831,8 @@ impl DxgiCapture {
             AcquireOutcome::FrameReady => {}
         }
 
-        // If only cursor/metadata changed and we already have a frame, reuse it.
-        if frame_info.LastPresentTime == 0 && self.last_frame.is_some() {
+        // Ignore cursor/metadata-only updates (including the initial zeroed frame right after attach).
+        if frame_info.LastPresentTime == 0 {
             // SAFETY: Releases the frame acquired above.
             let _ = unsafe { duplication.ReleaseFrame() };
             return Ok(AcquireStep::Frame(self.reuse_last_frame(timestamp_sec)));
@@ -486,22 +926,24 @@ fn downsample_bgra8_4k_to_1080p(raw_bytes: &[u8], row_pitch: usize, timestamp_se
 }
 
 #[inline]
-fn read_fp16_rgb_sanitized(row: &[u8], byte_offset: usize) -> (f32, f32, f32) {
+fn read_fp16_rgb_sanitized(row: &[u8], byte_offset: usize, sdr_white_scale: f32) -> (f32, f32, f32) {
     let r = u16::from_ne_bytes([row[byte_offset], row[byte_offset + 1]]);
     let g = u16::from_ne_bytes([row[byte_offset + 2], row[byte_offset + 3]]);
     let b = u16::from_ne_bytes([row[byte_offset + 4], row[byte_offset + 5]]);
     (
-        sanitize_scrgb(f16_to_f32(r)),
-        sanitize_scrgb(f16_to_f32(g)),
-        sanitize_scrgb(f16_to_f32(b)),
+        sanitize_scrgb(f16_to_f32(r), sdr_white_scale),
+        sanitize_scrgb(f16_to_f32(g), sdr_white_scale),
+        sanitize_scrgb(f16_to_f32(b), sdr_white_scale),
     )
 }
 
 fn tonemap_and_downsample_fp16_4k_to_1080p(
     raw_bytes: &[u8],
     row_pitch: usize,
+    sdr_white_scale: f32,
     timestamp_sec: f64,
 ) -> Frame {
+    let scale = normalize_sdr_white_scale(sdr_white_scale);
     let out_w = CANONICAL_WIDTH as usize;
     let out_h = CANONICAL_HEIGHT as usize;
     let mut out = vec![0u8; out_w * out_h * 4];
@@ -515,19 +957,19 @@ fn tonemap_and_downsample_fp16_4k_to_1080p(
 
         for ox in 0..out_w {
             let sx = ox * 16; // 2 FP16 RGBA pixels = 16 bytes
-            let (r00, g00, b00) = read_fp16_rgb_sanitized(row0, sx);
-            let (r10, g10, b10) = read_fp16_rgb_sanitized(row0, sx + 8);
-            let (r01, g01, b01) = read_fp16_rgb_sanitized(row1, sx);
-            let (r11, g11, b11) = read_fp16_rgb_sanitized(row1, sx + 8);
+            let (r00, g00, b00) = read_fp16_rgb_sanitized(row0, sx, scale);
+            let (r10, g10, b10) = read_fp16_rgb_sanitized(row0, sx + 8, scale);
+            let (r01, g01, b01) = read_fp16_rgb_sanitized(row1, sx, scale);
+            let (r11, g11, b11) = read_fp16_rgb_sanitized(row1, sx + 8, scale);
 
             let r = (r00 + r10 + r01 + r11) * 0.25;
             let g = (g00 + g10 + g01 + g11) * 0.25;
             let b = (b00 + b10 + b01 + b11) * 0.25;
 
             let dst = dst_row + ox * 4;
-            out[dst] = linear_to_srgb_u8(b);
-            out[dst + 1] = linear_to_srgb_u8(g);
-            out[dst + 2] = linear_to_srgb_u8(r);
+            out[dst] = linear01_to_srgb_u8(b);
+            out[dst + 1] = linear01_to_srgb_u8(g);
+            out[dst + 2] = linear01_to_srgb_u8(r);
             out[dst + 3] = 255;
         }
     }
@@ -628,6 +1070,44 @@ mod tests {
 
         // Negative / NaN / -inf -> 0 without panicking
         assert_eq!(&bgra[16..20], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn tonemap_fp16_to_bgra8_with_sdr_white_scale() {
+        // scRGB 3.0 = 0x4200, scRGB 0.642 ~= 0x3923 (0.64208984375), scRGB 12.0 = 0x4A00
+        let fp16_three: u16 = 0x4200;
+        let fp16_0642: u16 = 0x3923;
+        let fp16_twelve: u16 = 0x4A00;
+        let pixels: Vec<u16> = vec![
+            // (0,0): black
+            FP16_ZERO, FP16_ZERO, FP16_ZERO, FP16_ONE,
+            // (1,0): mid-gray at 240 nits (0.642 / 3.0 = 0.214 -> sRGB ~127)
+            fp16_0642, fp16_0642, fp16_0642, FP16_ONE,
+            // (2,0): SDR white at 240 nits (3.0 / 3.0 = 1.0 -> 255)
+            fp16_three, fp16_three, fp16_three, FP16_ONE,
+            // (3,0): HDR specular peak (12.0 / 3.0 = 4.0 -> clamped to 255)
+            fp16_twelve, fp16_twelve, fp16_twelve, FP16_ONE,
+            // (4,0): invalid values
+            FP16_NEG_ONE, FP16_NAN, FP16_POS_INF, FP16_ONE,
+        ];
+
+        let bgra = tonemap_fp16_to_bgra8_with_sdr_white(&pixels, 5, 1, 3.0);
+        assert_eq!(&bgra[0..4], &[0, 0, 0, 255]);
+        assert!(
+            (124..=132).contains(&bgra[4])
+                && bgra[4] == bgra[5]
+                && bgra[5] == bgra[6]
+                && bgra[7] == 255,
+            "expected mid-gray ~127 for scRGB 0.642 at scale 3.0, got {:?}",
+            &bgra[4..8]
+        );
+        assert_eq!(&bgra[8..12], &[255, 255, 255, 255]);
+        assert_eq!(&bgra[12..16], &[255, 255, 255, 255]);
+        assert_eq!(&bgra[16..20], &[255, 0, 0, 255]);
+
+        // Invalid scale falls back safely to 1.0.
+        assert_eq!(sanitize_scrgb(0.5, 0.0), 0.5);
+        assert_eq!(sanitize_scrgb(0.5, f32::NAN), 0.5);
     }
 
     #[test]
