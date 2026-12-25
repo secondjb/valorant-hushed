@@ -110,7 +110,10 @@ impl StateMachine {
     fn desired_paused(&self, det: RawDetection) -> bool {
         match det.state {
             GameState::LiveAlive | GameState::SpikePlantedAlive => true,
-            GameState::BuyPhase => det.timer_sec.is_some_and(|t| t <= self.pre_pause_sec),
+            GameState::BuyPhase => match det.timer_sec {
+                Some(t) => t <= self.pre_pause_sec,
+                None => self.confirmed_state == GameState::BuyPhase && self.music_paused_desired,
+            },
             GameState::Inactive
             | GameState::LiveDead
             | GameState::SpikePlantedDead
@@ -211,6 +214,25 @@ mod tests {
         assert_eq!(sm2.update(det(GameState::BuyPhase, Some(2)), 0.25), MusicAction::Pause);
         assert_eq!(sm2.current_state(), GameState::BuyPhase);
         assert!(sm2.is_music_paused_desired());
+    }
+
+    #[test]
+    fn buy_phase_pre_pause_stays_latched_when_timer_temporarily_none() {
+        let mut sm = StateMachine::new(2, 1.0, 3);
+
+        // Confirm BuyPhase and pre-pause at 3s
+        assert_eq!(sm.update(det(GameState::BuyPhase, Some(5)), 0.0), MusicAction::None);
+        assert_eq!(sm.update(det(GameState::BuyPhase, Some(4)), 0.25), MusicAction::None);
+        assert_eq!(sm.update(det(GameState::BuyPhase, Some(3)), 2.0), MusicAction::Pause);
+        assert!(sm.is_music_paused_desired());
+
+        // Timer briefly becomes unreadable (e.g. bright sky behind 0:01) -> stays paused
+        assert_eq!(sm.update(det(GameState::BuyPhase, None), 4.0), MusicAction::None);
+        assert!(sm.is_music_paused_desired());
+
+        // If timer jumps back above pre_pause_sec (e.g. next round 0:29), it resumes
+        assert_eq!(sm.update(det(GameState::BuyPhase, Some(29)), 6.0), MusicAction::Resume);
+        assert!(!sm.is_music_paused_desired());
     }
 
     #[test]

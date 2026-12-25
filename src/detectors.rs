@@ -309,7 +309,7 @@ impl HudDetector {
         }
 
         let stats = banner_stats(f);
-        stats.w_mid >= 0.35
+        stats.w_mid >= 0.48
             && stats.w_top < 0.25
             && (stats.w_mid - stats.w_bot) >= 0.15
             && stats.h_trans >= 600
@@ -322,6 +322,14 @@ impl HudDetector {
         let cf = canonicalize(frame);
         let f = &*cf;
 
+        // Round-end banners only appear during the post-round celebration (<= 6s or faded timer),
+        // never mid-BuyPhase (0:10..0:45) against warm orange/teal map walls.
+        if let Some(sec) = self.detect_timer_seconds(f) {
+            if sec > 6 {
+                return false;
+            }
+        }
+
         let stats = banner_stats(f);
         if stats.w_mid < 0.22 || stats.w_top >= 0.25 || stats.h_trans < 250 {
             return false;
@@ -329,7 +337,7 @@ impl HudDetector {
 
         // WON (sage/teal) and LOST (crimson/magenta) render a uniform translucent box behind text.
         let (pad_std, won_tint, lost_tint) = round_end_box_stats(f);
-        pad_std <= 36.0 && (won_tint >= 0.25 || lost_tint >= 0.30)
+        pad_std <= 42.0 && (won_tint >= 0.25 || lost_tint >= 0.30)
     }
 
     pub fn is_alive(&self, frame: &Frame) -> bool {
@@ -339,7 +347,7 @@ impl HudDetector {
         let cf = canonicalize(frame);
         let f = &*cf;
 
-        !self.has_spectator_banner(f) && self.has_hp_digits(f)
+        !self.has_spectator_banner(f) && !self.has_killed_by_panel(f) && self.has_hp_digits(f)
     }
 
     pub fn is_scoreboard_open(&self, frame: &Frame) -> bool {
@@ -397,7 +405,8 @@ impl HudDetector {
             return false;
         }
 
-        // Confirm horizontal gold/yellow self-row or ATK/DEF divider band.
+        // Confirm horizontal gold/yellow-green self-row or ATK/DEF divider band.
+        // Green/teal walls behind the translucent "Me" highlight can shift H up to ~65 and lower S.
         let mut max_gold_row = 0.0f32;
         for y in (370usize.max(roi.y1)..725usize.min(roi.y2)).step_by(2) {
             let mut row_total = 0usize;
@@ -406,7 +415,7 @@ impl HudDetector {
                 let px = px_at(f, x, y);
                 let (h, s, v) = rgb_to_hsv_u8(px[2], px[1], px[0]);
                 row_total += 1;
-                if (15.0..=40.0).contains(&h) && s >= 55.0 && v >= 85.0 {
+                if (15.0..=65.0).contains(&h) && s >= 40.0 && v >= 85.0 {
                     row_gold += 1;
                 }
             }
@@ -515,6 +524,7 @@ impl HudDetector {
 
     fn has_spectator_banner(&self, f: &Frame) -> bool {
         // "< [mouse] > SWITCH PLAYER" bar strictly inside default spectator_banner.
+        // Threshold at 220 preserves crisp glyph transitions even over bright beige walls or sky.
         let roi = norm_to_px(self.boxes.spectator_banner, f.width, f.height);
         let x1 = 118usize.max(roi.x1);
         let x2 = 276usize.min(roi.x2);
@@ -529,7 +539,7 @@ impl HudDetector {
         let mut transitions = 0usize;
 
         for y in y1..y2 {
-            let mut prev_hi = bgra_luma(px_at(f, x1, y)) >= 170.0;
+            let mut prev_hi = bgra_luma(px_at(f, x1, y)) >= 220.0;
             for x in x1..x2 {
                 let px = px_at(f, x, y);
                 let min_c = px[0].min(px[1]).min(px[2]);
@@ -539,7 +549,7 @@ impl HudDetector {
                 total += 1;
 
                 if x > x1 {
-                    let hi = bgra_luma(px) >= 170.0;
+                    let hi = bgra_luma(px) >= 220.0;
                     if hi != prev_hi {
                         transitions += 1;
                         prev_hi = hi;
@@ -548,11 +558,40 @@ impl HudDetector {
             }
         }
 
-        total > 0 && (white_count as f32) / (total as f32) >= 0.03 && transitions >= 120
+        total > 0 && (white_count as f32) / (total as f32) >= 0.03 && transitions >= 180
+    }
+
+    fn has_killed_by_panel(&self, f: &Frame) -> bool {
+        // Right-side "KILLED BY" / "COMBAT REPORT" card has a solid horizontal red killer-name bar.
+        // Caller checks is_buy_phase() first so a lingering BuyPhase Combat Report never looks dead.
+        let x1 = 1515usize.min(f.width as usize);
+        let x2 = 1895usize.min(f.width as usize);
+        let y1 = 300usize.min(f.height as usize);
+        let y2 = 550usize.min(f.height as usize);
+        if x2 <= x1 || y2 <= y1 {
+            return false;
+        }
+
+        let row_len = ((x2 - x1 + 1) / 2) as f32;
+        for y in (y1..y2).step_by(2) {
+            let mut red = 0usize;
+            for x in (x1..x2).step_by(2) {
+                let px = px_at(f, x, y);
+                let (b, g, r) = (px[0] as i32, px[1] as i32, px[2] as i32);
+                if r >= 150 && (r - g) >= 70 && (r - b) >= 40 {
+                    red += 1;
+                }
+            }
+            if (red as f32) / row_len >= 0.85 {
+                return true;
+            }
+        }
+        false
     }
 
     fn has_hp_digits(&self, f: &Frame) -> bool {
         // Bottom-center HP digits strictly inside alive_hud.
+        // Low HP (<= 30) pulses pinkish-white behind a translucent red glow, lowering G/B below 220.
         let roi = norm_to_px(self.boxes.alive_hud, f.width, f.height);
         let x1 = 570usize.max(roi.x1);
         let x2 = 710usize.min(roi.x2);
@@ -562,23 +601,20 @@ impl HudDetector {
             return false;
         }
 
-        let mut white_px = 0usize;
-        let mut low_hp_red_px = 0usize;
+        let mut digit_px = 0usize;
         for y in y1..y2 {
             for x in x1..x2 {
                 let px = px_at(f, x, y);
                 let (b, g, r) = (px[0], px[1], px[2]);
                 let min_c = b.min(g).min(r);
                 let max_c = b.max(g).max(r);
-                if min_c >= 220 && (max_c - min_c) <= 25 {
-                    white_px += 1;
-                } else if r >= 200 && g <= 90 && b <= 90 {
-                    low_hp_red_px += 1;
+                if (min_c >= 220 && (max_c - min_c) <= 25) || (r >= 200 && g >= 140 && b >= 140) {
+                    digit_px += 1;
                 }
             }
         }
 
-        (150..=3500).contains(&white_px) || (80..=3500).contains(&low_hp_red_px)
+        (150..=3500).contains(&digit_px)
     }
 
     fn match_digit_slot(&self, f: &Frame, slot_x: usize, slot_y: usize) -> Option<(u32, f32)> {

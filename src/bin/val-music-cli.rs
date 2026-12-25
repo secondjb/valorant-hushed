@@ -1,11 +1,17 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
+use serde::Deserialize;
 
-use val_music::config::HudBoxes;
-use val_music::frame::{Frame, NormRect};
+use val_music::config::{AppConfig, HudBoxes};
+use val_music::detectors::HudDetector;
+use val_music::frame::{Frame, FrameSource, NormRect};
+use val_music::media::{MediaController, MockMediaController};
+use val_music::state_machine::{GameState, MusicAction, StateMachine};
 use val_music::video_source::FfmpegVideoSource;
 
 #[derive(Parser)]
@@ -31,11 +37,60 @@ enum Commands {
         #[arg(long)]
         extract_digits: bool,
     },
+    /// Replay a video recording through HudDetector + StateMachine + MockMediaController.
+    Replay {
+        /// Path to the video file.
+        video: PathBuf,
+        /// Optional path to ground-truth JSON file.
+        #[arg(long)]
+        ground_truth: Option<PathBuf>,
+        /// Optional directory to dump debug PNGs for Unknown / mismatched windows.
+        #[arg(long)]
+        dump_debug: Option<PathBuf>,
+        /// Sampling frame rate in Hz.
+        #[arg(long, default_value_t = 4.0)]
+        fps: f32,
+        /// Optional start timestamp in seconds.
+        #[arg(long)]
+        start_sec: Option<f64>,
+        /// Optional duration in seconds.
+        #[arg(long)]
+        duration_sec: Option<f64>,
+    },
 }
 
-const DEFAULT_TIMESTAMPS: &[f64] = &[
-    15.0, 210.0, 222.0, 270.0, 282.0, 390.0, 462.0, 608.0,
-];
+#[derive(Debug, Deserialize)]
+struct GroundTruth {
+    deaths: Vec<TimestampEntry>,
+    #[serde(default)]
+    survived_rounds: Vec<u32>,
+    #[serde(default)]
+    alive_kills: Vec<TimestampEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TimestampEntry {
+    round: u32,
+    timestamp_sec: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TransitionEvent {
+    timestamp_sec: f64,
+    prev_state: GameState,
+    new_state: GameState,
+    action: MusicAction,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FrameSnapshot {
+    timestamp_sec: f64,
+    paused_desired: bool,
+    confirmed_state: GameState,
+    raw_state: GameState,
+}
+
+const DEFAULT_TIMESTAMPS: &[f64] = &[15.0, 210.0, 222.0, 270.0, 282.0, 390.0, 462.0, 608.0];
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -46,7 +101,300 @@ fn main() -> anyhow::Result<()> {
             timestamps,
             extract_digits,
         } => cmd_calibrate(video, out_dir, timestamps, extract_digits),
+        Commands::Replay {
+            video,
+            ground_truth,
+            dump_debug,
+            fps,
+            start_sec,
+            duration_sec,
+        } => cmd_replay(video, ground_truth, dump_debug, fps, start_sec, duration_sec),
     }
+}
+
+fn cmd_replay(
+    video: PathBuf,
+    ground_truth_path: Option<PathBuf>,
+    dump_debug: Option<PathBuf>,
+    fps: f32,
+    start_sec: Option<f64>,
+    duration_sec: Option<f64>,
+) -> anyhow::Result<()> {
+    let cfg = AppConfig::default();
+    let detector = HudDetector::new(cfg.hud_boxes.clone())?;
+    let mut sm = StateMachine::new(
+        cfg.debounce_frames,
+        cfg.cooldown_sec,
+        cfg.pre_pause_buy_phase_sec,
+    );
+    let mut media = MockMediaController::new();
+
+    let ground_truth: Option<GroundTruth> = match ground_truth_path {
+        Some(path) => {
+            let text = fs::read_to_string(&path)
+                .with_context(|| format!("failed to read ground truth {}", path.display()))?;
+            let gt: GroundTruth = serde_json::from_str(&text)
+                .with_context(|| format!("failed to parse ground truth {}", path.display()))?;
+            Some(gt)
+        }
+        None => None,
+    };
+
+    if let Some(dir) = &dump_debug {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create dump_debug dir {}", dir.display()))?;
+    }
+
+    let mut source = FfmpegVideoSource::open(&video, fps, start_sec, duration_sec)?;
+
+    let mut total_frames: u64 = 0;
+    let mut total_detect_secs: f64 = 0.0;
+    let mut max_detect_ms: f64 = 0.0;
+    let mut pause_count: u32 = 0;
+    let mut resume_count: u32 = 0;
+    let mut raw_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut transitions: Vec<TransitionEvent> = Vec::new();
+    let mut snapshots: Vec<FrameSnapshot> = Vec::new();
+    let mut prev_raw_unknown = false;
+    let mut dumped_unknown: u32 = 0;
+    let mut dumped_mismatch: u32 = 0;
+    const MAX_DUMP_UNKNOWN: u32 = 40;
+    const MAX_DUMP_MISMATCH: u32 = 80;
+
+    let mut prev_confirmed = sm.current_state();
+
+    while let Some(frame) = source.next_frame()? {
+        let t0 = Instant::now();
+        let det = detector.analyze(&frame);
+        let dt = t0.elapsed().as_secs_f64();
+        total_detect_secs += dt;
+        let dt_ms = dt * 1000.0;
+        if dt_ms > max_detect_ms {
+            max_detect_ms = dt_ms;
+        }
+
+        let action = sm.update(det, frame.timestamp_sec);
+        match action {
+            MusicAction::Pause => {
+                pause_count += 1;
+                let _ = media.pause();
+            }
+            MusicAction::Resume => {
+                resume_count += 1;
+                let _ = media.resume_if_we_paused();
+            }
+            MusicAction::None => {}
+        }
+
+        let new_confirmed = sm.current_state();
+        if new_confirmed != prev_confirmed || action != MusicAction::None {
+            let ev = TransitionEvent {
+                timestamp_sec: frame.timestamp_sec,
+                prev_state: prev_confirmed,
+                new_state: new_confirmed,
+                action,
+            };
+            println!(
+                "[{}] {:?} -> {:?} | MusicAction::{:?} (raw={:?} timer={:?})",
+                format_mmss(ev.timestamp_sec),
+                ev.prev_state,
+                ev.new_state,
+                ev.action,
+                det.state,
+                det.timer_sec
+            );
+            transitions.push(ev);
+            prev_confirmed = new_confirmed;
+        }
+
+        *raw_counts.entry(format!("{:?}", det.state)).or_insert(0) += 1;
+        total_frames += 1;
+        snapshots.push(FrameSnapshot {
+            timestamp_sec: frame.timestamp_sec,
+            paused_desired: sm.is_music_paused_desired(),
+            confirmed_state: new_confirmed,
+            raw_state: det.state,
+        });
+
+        if let Some(dir) = &dump_debug {
+            let is_unknown = det.state == GameState::Unknown;
+            if is_unknown && !prev_raw_unknown && dumped_unknown < MAX_DUMP_UNKNOWN {
+                let p = dir.join(format!(
+                    "unknown_{}.png",
+                    format_ts_file(frame.timestamp_sec)
+                ));
+                let _ = frame.save_png(&p);
+                dumped_unknown += 1;
+            }
+            prev_raw_unknown = is_unknown;
+
+            if let Some(gt) = &ground_truth {
+                let in_alive_window = gt
+                    .alive_kills
+                    .iter()
+                    .any(|k| (frame.timestamp_sec - k.timestamp_sec).abs() <= 0.6);
+                if in_alive_window && !sm.is_music_paused_desired() && dumped_mismatch < MAX_DUMP_MISMATCH
+                {
+                    let p = dir.join(format!(
+                        "alive_unpaused_{}.png",
+                        format_ts_file(frame.timestamp_sec)
+                    ));
+                    let _ = frame.save_png(&p);
+                    dumped_mismatch += 1;
+                }
+            }
+        }
+    }
+
+    let avg_ms = if total_frames > 0 {
+        (total_detect_secs * 1000.0) / (total_frames as f64)
+    } else {
+        0.0
+    };
+
+    println!("\n=== Replay Summary ===");
+    println!("Video: {}", video.display());
+    println!("Frames: {total_frames} (fps={fps})");
+    println!("Detector time: avg {avg_ms:.3} ms/frame | max {max_detect_ms:.3} ms/frame");
+    println!("Music toggles: {pause_count} pauses | {resume_count} resumes");
+    println!("Raw state counts: {raw_counts:?}");
+    if dump_debug.is_some() {
+        println!(
+            "Debug dumps: {dumped_unknown} unknown | {dumped_mismatch} alive-unpaused"
+        );
+    }
+
+    if let Some(gt) = ground_truth {
+        println!(
+            "\n=== Ground-Truth Verification (survived_rounds={:?}) ===",
+            gt.survived_rounds
+        );
+
+        let mut death_hits = 0usize;
+        let mut death_misses = 0usize;
+        let mut latencies: Vec<f64> = Vec::new();
+
+        for d in &gt.deaths {
+            let matched = transitions.iter().find(|ev| {
+                let delta = ev.timestamp_sec - d.timestamp_sec;
+                let is_dead_trans = matches!(
+                    ev.new_state,
+                    GameState::LiveDead | GameState::SpikePlantedDead
+                ) && matches!(
+                    ev.prev_state,
+                    GameState::LiveAlive | GameState::SpikePlantedAlive
+                );
+                let is_resume = ev.action == MusicAction::Resume;
+                (-1.0..=3.5).contains(&delta) && (is_dead_trans || is_resume)
+            });
+
+            match matched {
+                Some(ev) => {
+                    let lat = ev.timestamp_sec - d.timestamp_sec;
+                    latencies.push(lat);
+                    death_hits += 1;
+                    println!(
+                        "  [PASS] R{:02} death @ {} -> {:?} -> {:?} | {:?} at {} (delta {:+.2}s)",
+                        d.round,
+                        format_mmss(d.timestamp_sec),
+                        ev.prev_state,
+                        ev.new_state,
+                        ev.action,
+                        format_mmss(ev.timestamp_sec),
+                        lat
+                    );
+                }
+                None => {
+                    death_misses += 1;
+                    println!(
+                        "  [MISS] R{:02} death @ {} (no dead/resume transition in [-1.0s, +3.5s])",
+                        d.round,
+                        format_mmss(d.timestamp_sec)
+                    );
+                }
+            }
+        }
+
+        if !latencies.is_empty() {
+            latencies.sort_by(|a, b| a.total_cmp(b));
+            let median = latencies[latencies.len() / 2];
+            let max_lat = *latencies.last().unwrap();
+            let min_lat = *latencies.first().unwrap();
+            println!(
+                "Deaths matched: {death_hits}/{} (misses={death_misses}) | latency min={min_lat:+.2}s median={median:+.2}s max={max_lat:+.2}s",
+                gt.deaths.len()
+            );
+        } else {
+            println!("Deaths matched: 0/{}", gt.deaths.len());
+        }
+
+        let mut alive_ok = 0usize;
+        let mut alive_bad = 0usize;
+        for k in &gt.alive_kills {
+            let snap = snapshots
+                .iter()
+                .min_by(|a, b| {
+                    (a.timestamp_sec - k.timestamp_sec)
+                        .abs()
+                        .total_cmp(&(b.timestamp_sec - k.timestamp_sec).abs())
+                });
+            match snap {
+                Some(s) if s.paused_desired => {
+                    alive_ok += 1;
+                    println!(
+                        "  [PASS] R{:02} alive_kill @ {} -> paused=true (state={:?}, raw={:?} at {})",
+                        k.round,
+                        format_mmss(k.timestamp_sec),
+                        s.confirmed_state,
+                        s.raw_state,
+                        format_mmss(s.timestamp_sec)
+                    );
+                }
+                Some(s) => {
+                    alive_bad += 1;
+                    println!(
+                        "  [FAIL] R{:02} alive_kill @ {} -> paused=FALSE (state={:?}, raw={:?} at {})",
+                        k.round,
+                        format_mmss(k.timestamp_sec),
+                        s.confirmed_state,
+                        s.raw_state,
+                        format_mmss(s.timestamp_sec)
+                    );
+                }
+                None => {
+                    alive_bad += 1;
+                    println!(
+                        "  [FAIL] R{:02} alive_kill @ {} -> no frame found",
+                        k.round,
+                        format_mmss(k.timestamp_sec)
+                    );
+                }
+            }
+        }
+        println!(
+            "Alive-kills paused: {alive_ok}/{} (failures={alive_bad})",
+            gt.alive_kills.len()
+        );
+
+        if death_misses > 0 || alive_bad > 0 {
+            bail!(
+                "ground-truth check failed: {death_misses} missed deaths, {alive_bad} unpaused alive-kills"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn format_mmss(sec: f64) -> String {
+    let total = sec.max(0.0);
+    let mins = (total / 60.0).floor() as u64;
+    let rem = total - (mins as f64) * 60.0;
+    format!("{mins:02}:{rem:05.2}")
+}
+
+fn format_ts_file(sec: f64) -> String {
+    format!("{sec:07.2}").replace('.', "_")
 }
 
 fn cmd_calibrate(
