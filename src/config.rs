@@ -1,0 +1,151 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+
+use crate::frame::NormRect;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct HudBoxes {
+    pub top_timer: NormRect,
+    pub buy_phase_banner: NormRect,
+    pub round_end_banner: NormRect,
+    pub alive_hud: NormRect,
+    pub spectator_banner: NormRect,
+    pub scoreboard_overlay: NormRect,
+}
+
+impl Default for HudBoxes {
+    fn default() -> Self {
+        Self {
+            top_timer: NormRect::new(0.46, 0.015, 0.54, 0.075),
+            buy_phase_banner: NormRect::new(0.38, 0.14, 0.62, 0.24),
+            round_end_banner: NormRect::new(0.30, 0.15, 0.70, 0.30),
+            alive_hud: NormRect::new(0.30, 0.86, 0.70, 0.99),
+            spectator_banner: NormRect::new(0.35, 0.76, 0.65, 0.96),
+            scoreboard_overlay: NormRect::new(0.20, 0.20, 0.80, 0.80),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AppConfig {
+    pub poll_hz: f32,
+    pub debounce_frames: u32,
+    pub cooldown_sec: f32,
+    pub pre_pause_buy_phase_sec: u32,
+    pub only_when_focused: bool,
+    pub allowed_queues: Vec<String>,
+    pub preferred_media_apps: Vec<String>,
+    pub ignored_media_apps: Vec<String>,
+    pub hud_boxes: HudBoxes,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            poll_hz: 4.0,
+            debounce_frames: 2,
+            cooldown_sec: 1.0,
+            pre_pause_buy_phase_sec: 3,
+            only_when_focused: true,
+            allowed_queues: vec![
+                "competitive".to_string(),
+                "swiftplay".to_string(),
+                "unrated".to_string(),
+                "premier".to_string(),
+                "spikerush".to_string(),
+            ],
+            preferred_media_apps: vec!["prism".to_string()],
+            ignored_media_apps: Vec::new(),
+            hud_boxes: HudBoxes::default(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn is_queue_allowed(&self, queue_id: &str) -> bool {
+        let trimmed = queue_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.allowed_queues
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(trimmed))
+    }
+
+    pub fn load_or_create(path: &Path) -> anyhow::Result<Self> {
+        if path.exists() {
+            let contents = fs::read_to_string(path)
+                .with_context(|| format!("failed to read config from {}", path.display()))?;
+            let config: Self = serde_json::from_str(&contents)
+                .with_context(|| format!("failed to parse config JSON at {}", path.display()))?;
+            return Ok(config);
+        }
+
+        let config = Self::default();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create config directory {}", parent.display())
+            })?;
+        }
+        let json =
+            serde_json::to_string_pretty(&config).context("failed to serialize default config")?;
+        fs::write(path, json)
+            .with_context(|| format!("failed to write default config to {}", path.display()))?;
+        Ok(config)
+    }
+}
+
+pub fn default_config_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("ValMusicPauser").join("config.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn default_config_allows_ranked_and_swiftplay_but_blocks_tdm_and_dm() {
+        let cfg = AppConfig::default();
+        assert!(cfg.is_queue_allowed("competitive"));
+        assert!(cfg.is_queue_allowed("COMPETITIVE"));
+        assert!(cfg.is_queue_allowed("swiftplay"));
+        assert!(cfg.is_queue_allowed("unrated"));
+        assert!(cfg.is_queue_allowed("premier"));
+        assert!(cfg.is_queue_allowed("spikerush"));
+        assert!(!cfg.is_queue_allowed("hurm"));
+        assert!(!cfg.is_queue_allowed("deathmatch"));
+        assert!(!cfg.is_queue_allowed(""));
+        assert!(!cfg.is_queue_allowed("   "));
+        assert_eq!(cfg.preferred_media_apps, vec!["prism".to_string()]);
+        assert_eq!(cfg.pre_pause_buy_phase_sec, 3);
+    }
+
+    #[test]
+    fn config_roundtrips_json_on_disk() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "val_music_config_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let path = dir.join("config.json");
+
+        let created = AppConfig::load_or_create(&path).expect("should create default config");
+        assert!(path.exists());
+        let loaded = AppConfig::load_or_create(&path).expect("should reload existing config");
+        assert_eq!(created, loaded);
+        assert_eq!(created, AppConfig::default());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
