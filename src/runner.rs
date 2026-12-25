@@ -164,9 +164,13 @@ where
                 Ok(SLEEP_INACTIVE)
             }
             GateStatus::UnfocusedHold { .. } => {
-                // Release capture while alt-tabbed without toggling music.
+                // Release capture while alt-tabbed; auto-pause if a buy-phase countdown expires.
                 self.capture = None;
-                self.sm.on_unfocused_hold();
+                let action = self.sm.poll_unfocused_hold(now_sec);
+                self.last_action = action;
+                if action == MusicAction::Pause && !self.dry_run {
+                    let _ = self.media.pause();
+                }
                 Ok(SLEEP_UNFOCUSED)
             }
             GateStatus::Active { .. } => {
@@ -416,5 +420,48 @@ mod tests {
         assert!(!runner.status().we_paused);
         assert_eq!(runner.media.actions, vec![true, false]);
         assert_eq!(runner.step(1.0).unwrap(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn unfocused_hold_pauses_when_buy_phase_timer_expires() {
+        let cfg = AppConfig::default();
+        let detector = HudDetector::new(cfg.hud_boxes.clone()).unwrap();
+        let gate_state = Arc::new(Mutex::new(GateStatus::UnfocusedHold {
+            queue_id: "swiftplay".to_string(),
+        }));
+        let gate = SharedGate {
+            status: Arc::clone(&gate_state),
+        };
+        let media = MockMediaController::new();
+        let live_frame = load_fixture_frame("live_alive.png");
+
+        let factory = move || -> anyhow::Result<Box<dyn FrameSource>> {
+            Ok(Box::new(CountingFrameSource {
+                frame: live_frame.clone(),
+                drops: Arc::new(AtomicUsize::new(0)),
+            }))
+        };
+
+        let mut runner = RuntimeLoop::new(cfg, gate, detector, media, factory, false);
+
+        // Put state machine into confirmed BuyPhase at t=10.0 with timer=12 (pre_pause=3 -> deadline=19.0).
+        let det = crate::state_machine::RawDetection {
+            state: GameState::BuyPhase,
+            timer_sec: Some(12),
+        };
+        assert_eq!(runner.sm.update(det, 9.75), MusicAction::None);
+        assert_eq!(runner.sm.update(det, 10.0), MusicAction::None);
+
+        // Before deadline: no pause.
+        assert_eq!(runner.step(15.0).unwrap(), Duration::from_secs(1));
+        assert_eq!(runner.last_action(), MusicAction::None);
+        assert!(!runner.status().we_paused);
+        assert!(runner.media.actions.is_empty());
+
+        // At deadline: auto-pauses.
+        assert_eq!(runner.step(19.0).unwrap(), Duration::from_secs(1));
+        assert_eq!(runner.last_action(), MusicAction::Pause);
+        assert!(runner.status().we_paused);
+        assert_eq!(runner.media.actions, vec![true]);
     }
 }

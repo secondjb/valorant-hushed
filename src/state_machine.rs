@@ -33,6 +33,8 @@ pub struct StateMachine {
     pending_count: u32,
     music_paused_desired: bool,
     last_toggle_sec: Option<f64>,
+    last_buy_timer_sec: Option<u32>,
+    buy_phase_pause_at_sec: Option<f64>,
 }
 
 impl StateMachine {
@@ -46,11 +48,37 @@ impl StateMachine {
             pending_count: 0,
             music_paused_desired: false,
             last_toggle_sec: None,
+            last_buy_timer_sec: None,
+            buy_phase_pause_at_sec: None,
         }
     }
 
-    pub fn update(&mut self, det: RawDetection, now_sec: f64) -> MusicAction {
+    pub fn update(&mut self, mut det: RawDetection, now_sec: f64) -> MusicAction {
         if matches!(det.state, GameState::MenuOverlay | GameState::Unknown) {
+            return MusicAction::None;
+        }
+
+        // Monotonic BuyPhase guard: if the "BUY PHASE" banner fades out or is glared out
+        // while the buy-phase countdown timer is still running (1..=45s and non-increasing),
+        // treat LiveAlive as BuyPhase so music keeps playing until pre_pause_sec.
+        if self.confirmed_state == GameState::BuyPhase && det.state == GameState::LiveAlive {
+            if let Some(t) = det.timer_sec {
+                if (1..=45).contains(&t)
+                    && self.last_buy_timer_sec.is_none_or(|last| t <= last + 1)
+                {
+                    det = RawDetection {
+                        state: GameState::BuyPhase,
+                        timer_sec: Some(t),
+                    };
+                }
+            }
+        }
+
+        // RoundEnd guard: ignore post-round celebration LiveAlive flickers at low/missing timers.
+        if self.confirmed_state == GameState::RoundEnd
+            && det.state == GameState::LiveAlive
+            && det.timer_sec.is_none_or(|t| t <= 6)
+        {
             return MusicAction::None;
         }
 
@@ -77,13 +105,34 @@ impl StateMachine {
             self.confirmed_state
         };
 
-        self.apply_desired_music_state(prev_state, det, now_sec)
+        if self.confirmed_state != GameState::BuyPhase {
+            self.last_buy_timer_sec = None;
+            self.buy_phase_pause_at_sec = None;
+        }
+
+        let action = self.apply_desired_music_state(prev_state, det, now_sec);
+
+        if self.confirmed_state == GameState::BuyPhase {
+            if let Some(t) = det.timer_sec {
+                self.last_buy_timer_sec = Some(t);
+                if !self.music_paused_desired && t > self.pre_pause_sec {
+                    self.buy_phase_pause_at_sec =
+                        Some(now_sec + (t - self.pre_pause_sec) as f64);
+                } else {
+                    self.buy_phase_pause_at_sec = None;
+                }
+            }
+        }
+
+        action
     }
 
     pub fn on_gate_inactive(&mut self, now_sec: f64) -> MusicAction {
         self.confirmed_state = GameState::Inactive;
         self.pending_state = None;
         self.pending_count = 0;
+        self.last_buy_timer_sec = None;
+        self.buy_phase_pause_at_sec = None;
 
         if self.music_paused_desired {
             self.music_paused_desired = false;
@@ -97,6 +146,22 @@ impl StateMachine {
     pub fn on_unfocused_hold(&mut self) {
         self.pending_state = None;
         self.pending_count = 0;
+    }
+
+    pub fn poll_unfocused_hold(&mut self, now_sec: f64) -> MusicAction {
+        self.on_unfocused_hold();
+        if self.confirmed_state == GameState::BuyPhase
+            && !self.music_paused_desired
+            && self
+                .buy_phase_pause_at_sec
+                .is_some_and(|deadline| now_sec >= deadline)
+        {
+            self.music_paused_desired = true;
+            self.last_toggle_sec = Some(now_sec);
+            self.buy_phase_pause_at_sec = None;
+            return MusicAction::Pause;
+        }
+        MusicAction::None
     }
 
     pub fn current_state(&self) -> GameState {
@@ -352,5 +417,93 @@ mod tests {
 
         // Calling again returns None
         assert_eq!(sm.on_gate_inactive(3.0), MusicAction::None);
+    }
+
+    #[test]
+    fn buy_phase_ignores_live_alive_while_countdown_timer_still_running() {
+        let mut sm = StateMachine::new(2, 1.0, 3);
+
+        // Confirm BuyPhase at 12s
+        assert_eq!(sm.update(det(GameState::BuyPhase, Some(12)), 0.0), MusicAction::None);
+        assert_eq!(sm.update(det(GameState::BuyPhase, Some(12)), 0.25), MusicAction::None);
+        assert_eq!(sm.current_state(), GameState::BuyPhase);
+        assert!(!sm.is_music_paused_desired());
+
+        // BUY PHASE banner fades out while countdown timer is still running -> treated as BuyPhase
+        assert_eq!(sm.update(det(GameState::LiveAlive, Some(11)), 1.0), MusicAction::None);
+        assert_eq!(sm.update(det(GameState::LiveAlive, Some(10)), 2.0), MusicAction::None);
+        assert_eq!(sm.current_state(), GameState::BuyPhase);
+        assert!(!sm.is_music_paused_desired());
+
+        // Reaches pre_pause_sec (3s) while still misclassified as LiveAlive -> pauses right on schedule
+        assert_eq!(sm.update(det(GameState::LiveAlive, Some(3)), 9.0), MusicAction::Pause);
+        assert_eq!(sm.current_state(), GameState::BuyPhase);
+        assert!(sm.is_music_paused_desired());
+
+        // Round starts (clock jumps up to 99s) -> cleanly transitions to LiveAlive
+        assert_eq!(sm.update(det(GameState::LiveAlive, Some(99)), 12.0), MusicAction::None);
+        assert_eq!(sm.update(det(GameState::LiveAlive, Some(99)), 12.25), MusicAction::None);
+        assert_eq!(sm.current_state(), GameState::LiveAlive);
+        assert!(sm.is_music_paused_desired());
+    }
+
+    #[test]
+    fn round_end_ignores_celebration_live_alive_flicker_at_low_timer() {
+        let mut sm = StateMachine::new(2, 1.0, 3);
+
+        // Confirm RoundEnd
+        assert_eq!(sm.update(det(GameState::RoundEnd, None), 0.0), MusicAction::None);
+        assert_eq!(sm.update(det(GameState::RoundEnd, None), 0.25), MusicAction::None);
+        assert_eq!(sm.current_state(), GameState::RoundEnd);
+        assert!(!sm.is_music_paused_desired());
+
+        // Post-round celebration LiveAlive flicker with low or missing timer is ignored
+        assert_eq!(sm.update(det(GameState::LiveAlive, Some(2)), 0.5), MusicAction::None);
+        assert_eq!(sm.update(det(GameState::LiveAlive, Some(2)), 0.75), MusicAction::None);
+        assert_eq!(sm.update(det(GameState::LiveAlive, None), 1.0), MusicAction::None);
+        assert_eq!(sm.update(det(GameState::LiveAlive, None), 1.25), MusicAction::None);
+        assert_eq!(sm.current_state(), GameState::RoundEnd);
+        assert!(!sm.is_music_paused_desired());
+    }
+
+    #[test]
+    fn alt_tab_during_buy_phase_auto_pauses_when_countdown_expires() {
+        let mut sm = StateMachine::new(2, 1.0, 3);
+
+        // Confirm BuyPhase at t=10.0 with timer=12 (pre_pause deadline = 10.0 + (12 - 3) = 19.0)
+        assert_eq!(sm.update(det(GameState::BuyPhase, Some(12)), 9.75), MusicAction::None);
+        assert_eq!(sm.update(det(GameState::BuyPhase, Some(12)), 10.0), MusicAction::None);
+        assert_eq!(sm.current_state(), GameState::BuyPhase);
+        assert!(!sm.is_music_paused_desired());
+
+        // Alt-tabbed before deadline -> holds
+        assert_eq!(sm.poll_unfocused_hold(15.0), MusicAction::None);
+        assert!(!sm.is_music_paused_desired());
+
+        // At deadline -> auto-pauses
+        assert_eq!(sm.poll_unfocused_hold(19.0), MusicAction::Pause);
+        assert!(sm.is_music_paused_desired());
+
+        // Subsequent polls do not re-trigger
+        assert_eq!(sm.poll_unfocused_hold(20.0), MusicAction::None);
+    }
+
+    #[test]
+    fn alt_tab_while_dead_or_live_still_holds_without_toggling() {
+        let mut sm = StateMachine::new(2, 1.0, 3);
+
+        // Confirm LiveAlive (paused)
+        assert_eq!(sm.update(det(GameState::LiveAlive, Some(80)), 0.0), MusicAction::None);
+        assert_eq!(sm.update(det(GameState::LiveAlive, Some(80)), 0.25), MusicAction::Pause);
+        assert!(sm.is_music_paused_desired());
+        assert_eq!(sm.poll_unfocused_hold(10.0), MusicAction::None);
+        assert!(sm.is_music_paused_desired());
+
+        // Confirm LiveDead (playing)
+        assert_eq!(sm.update(det(GameState::LiveDead, Some(70)), 11.0), MusicAction::None);
+        assert_eq!(sm.update(det(GameState::LiveDead, Some(70)), 11.25), MusicAction::Resume);
+        assert!(!sm.is_music_paused_desired());
+        assert_eq!(sm.poll_unfocused_hold(100.0), MusicAction::None);
+        assert!(!sm.is_music_paused_desired());
     }
 }
