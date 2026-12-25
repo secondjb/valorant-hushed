@@ -718,6 +718,7 @@ impl HudDetector {
 
         let mut white_px = 0usize;
         let mut red_px = 0usize;
+        let mut pink_px = 0usize;
         for y in y1..y2 {
             for x in x1..x2 {
                 let px = px_at(f, x, y);
@@ -732,11 +733,18 @@ impl HudDetector {
                     && (r as i16 - b as i16) >= 65
                 {
                     red_px += 1;
+                } else if r >= 200
+                    && g >= 135
+                    && b >= 135
+                    && (r as i16 - g as i16) >= 15
+                    && (r as i16 - b as i16) >= 15
+                {
+                    pink_px += 1;
                 }
             }
         }
 
-        white_px >= 150 || (80..=3500).contains(&red_px)
+        white_px >= 150 || red_px >= 80 || pink_px >= 120
     }
 
     fn match_digit_slot(&self, f: &Frame, slot_x: usize, slot_y: usize) -> Option<(u32, f32)> {
@@ -1170,6 +1178,16 @@ mod tests {
         println!("megamap_plus_scoreboard.png -> {:?}", res);
         assert!(det.is_megamap_open(&frame));
         assert_eq!(res.state, GameState::MenuOverlay);
+    }
+
+    #[test]
+    fn fixture_low_hp_pulsing_alive() {
+        let det = detector();
+        let frame = load_fixture("low_hp_pulsing_alive.png");
+        let res = det.analyze(&frame);
+        println!("low_hp_pulsing_alive.png -> {:?}", res);
+        assert!(det.is_alive(&frame));
+        assert_eq!(res.state, GameState::LiveAlive);
     }
 
     #[test]
