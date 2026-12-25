@@ -31,6 +31,14 @@ impl Default for HudBoxes {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseStyle {
+    #[default]
+    Pause,
+    Duck,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AppConfig {
     pub poll_hz: f32,
@@ -39,11 +47,25 @@ pub struct AppConfig {
     pub pre_pause_buy_phase_sec: u32,
     pub only_when_focused: bool,
     #[serde(default)]
+    pub pause_style: PauseStyle,
+    #[serde(default = "default_duck_volume_pct")]
+    pub duck_volume_pct: u8,
+    #[serde(default)]
+    pub death_resume_delay_sec: f32,
+    #[serde(default)]
+    pub keep_paused_while_spectating: bool,
+    #[serde(default)]
+    pub toggle_hotkey: String,
+    #[serde(default)]
     pub benchmark_logging: bool,
     pub allowed_queues: Vec<String>,
     pub preferred_media_apps: Vec<String>,
     pub ignored_media_apps: Vec<String>,
     pub hud_boxes: HudBoxes,
+}
+
+fn default_duck_volume_pct() -> u8 {
+    15
 }
 
 impl Default for AppConfig {
@@ -54,6 +76,11 @@ impl Default for AppConfig {
             cooldown_sec: 1.0,
             pre_pause_buy_phase_sec: 3,
             only_when_focused: true,
+            pause_style: PauseStyle::Pause,
+            duck_volume_pct: default_duck_volume_pct(),
+            death_resume_delay_sec: 0.0,
+            keep_paused_while_spectating: false,
+            toggle_hotkey: String::new(),
             benchmark_logging: false,
             allowed_queues: vec![
                 "competitive".to_string(),
@@ -80,6 +107,30 @@ impl AppConfig {
             .any(|allowed| allowed.eq_ignore_ascii_case(trimmed))
     }
 
+    pub fn set_queue_allowed(&mut self, queue_id: &str, allowed: bool) {
+        if allowed {
+            if !self.is_queue_allowed(queue_id) {
+                self.allowed_queues.push(queue_id.to_string());
+            }
+        } else {
+            self.allowed_queues
+                .retain(|q| !q.eq_ignore_ascii_case(queue_id.trim()));
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create config directory {}", parent.display())
+            })?;
+        }
+        let json =
+            serde_json::to_string_pretty(self).context("failed to serialize config")?;
+        fs::write(path, json)
+            .with_context(|| format!("failed to write config to {}", path.display()))?;
+        Ok(())
+    }
+
     pub fn load_or_create(path: &Path) -> anyhow::Result<Self> {
         if path.exists() {
             let contents = fs::read_to_string(path)
@@ -90,15 +141,7 @@ impl AppConfig {
         }
 
         let config = Self::default();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create config directory {}", parent.display())
-            })?;
-        }
-        let json =
-            serde_json::to_string_pretty(&config).context("failed to serialize default config")?;
-        fs::write(path, json)
-            .with_context(|| format!("failed to write default config to {}", path.display()))?;
+        config.save(path)?;
         Ok(config)
     }
 }

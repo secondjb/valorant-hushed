@@ -28,6 +28,8 @@ pub struct StateMachine {
     debounce_frames: u32,
     cooldown_sec: f32,
     pre_pause_sec: u32,
+    death_resume_delay_sec: f32,
+    keep_paused_while_spectating: bool,
     confirmed_state: GameState,
     pending_state: Option<GameState>,
     pending_count: u32,
@@ -35,6 +37,7 @@ pub struct StateMachine {
     last_toggle_sec: Option<f64>,
     last_buy_timer_sec: Option<u32>,
     buy_phase_pause_at_sec: Option<f64>,
+    death_resume_at_sec: Option<f64>,
 }
 
 impl StateMachine {
@@ -43,6 +46,8 @@ impl StateMachine {
             debounce_frames: debounce_frames.max(1),
             cooldown_sec: cooldown_sec.max(0.0),
             pre_pause_sec,
+            death_resume_delay_sec: 0.0,
+            keep_paused_while_spectating: false,
             confirmed_state: GameState::Inactive,
             pending_state: None,
             pending_count: 0,
@@ -50,7 +55,18 @@ impl StateMachine {
             last_toggle_sec: None,
             last_buy_timer_sec: None,
             buy_phase_pause_at_sec: None,
+            death_resume_at_sec: None,
         }
+    }
+
+    pub fn with_behavior(
+        mut self,
+        death_resume_delay_sec: f32,
+        keep_paused_while_spectating: bool,
+    ) -> Self {
+        self.death_resume_delay_sec = death_resume_delay_sec.max(0.0);
+        self.keep_paused_while_spectating = keep_paused_while_spectating;
+        self
     }
 
     pub fn update(&mut self, mut det: RawDetection, now_sec: f64) -> MusicAction {
@@ -110,6 +126,13 @@ impl StateMachine {
             self.buy_phase_pause_at_sec = None;
         }
 
+        if !matches!(
+            self.confirmed_state,
+            GameState::LiveDead | GameState::SpikePlantedDead
+        ) {
+            self.death_resume_at_sec = None;
+        }
+
         let action = self.apply_desired_music_state(prev_state, det, now_sec);
 
         if self.confirmed_state == GameState::BuyPhase {
@@ -133,6 +156,7 @@ impl StateMachine {
         self.pending_count = 0;
         self.last_buy_timer_sec = None;
         self.buy_phase_pause_at_sec = None;
+        self.death_resume_at_sec = None;
 
         if self.music_paused_desired {
             self.music_paused_desired = false;
@@ -179,10 +203,8 @@ impl StateMachine {
                 Some(t) => t <= self.pre_pause_sec,
                 None => self.confirmed_state == GameState::BuyPhase && self.music_paused_desired,
             },
-            GameState::Inactive
-            | GameState::LiveDead
-            | GameState::SpikePlantedDead
-            | GameState::RoundEnd => false,
+            GameState::LiveDead | GameState::SpikePlantedDead => self.keep_paused_while_spectating,
+            GameState::Inactive | GameState::RoundEnd => false,
             GameState::MenuOverlay | GameState::Unknown => self.music_paused_desired,
         }
     }
@@ -195,6 +217,7 @@ impl StateMachine {
     ) -> MusicAction {
         let desired = self.desired_paused(det);
         if desired == self.music_paused_desired {
+            self.death_resume_at_sec = None;
             return MusicAction::None;
         }
 
@@ -205,6 +228,27 @@ impl StateMachine {
                 GameState::LiveDead | GameState::SpikePlantedDead
             )
         );
+
+        let is_dead_state = matches!(
+            self.confirmed_state,
+            GameState::LiveDead | GameState::SpikePlantedDead
+        );
+
+        // Optional delay before resuming music on death.
+        if !desired && is_dead_state && self.death_resume_delay_sec > 0.0 {
+            let deadline = *self
+                .death_resume_at_sec
+                .get_or_insert(now_sec + f64::from(self.death_resume_delay_sec));
+            if now_sec < deadline {
+                return MusicAction::None;
+            }
+            self.death_resume_at_sec = None;
+            self.music_paused_desired = false;
+            self.last_toggle_sec = Some(now_sec);
+            return MusicAction::Resume;
+        }
+
+        self.death_resume_at_sec = None;
 
         let cooldown_elapsed = self
             .last_toggle_sec
@@ -504,6 +548,50 @@ mod tests {
         assert_eq!(sm.update(det(GameState::LiveDead, Some(70)), 11.25), MusicAction::Resume);
         assert!(!sm.is_music_paused_desired());
         assert_eq!(sm.poll_unfocused_hold(100.0), MusicAction::None);
+        assert!(!sm.is_music_paused_desired());
+    }
+
+    #[test]
+    fn keep_paused_while_spectating_holds_pause_until_round_end() {
+        let mut sm = StateMachine::new(2, 1.0, 3).with_behavior(0.0, true);
+
+        // Confirm LiveAlive -> Pause
+        assert_eq!(sm.update(det(GameState::LiveAlive, Some(80)), 0.0), MusicAction::None);
+        assert_eq!(sm.update(det(GameState::LiveAlive, Some(80)), 0.25), MusicAction::Pause);
+        assert!(sm.is_music_paused_desired());
+
+        // Die -> stays paused while spectating
+        assert_eq!(sm.update(det(GameState::LiveDead, Some(70)), 1.0), MusicAction::None);
+        assert_eq!(sm.update(det(GameState::LiveDead, Some(70)), 1.25), MusicAction::None);
+        assert_eq!(sm.current_state(), GameState::LiveDead);
+        assert!(sm.is_music_paused_desired());
+
+        // RoundEnd -> resumes
+        assert_eq!(sm.update(det(GameState::RoundEnd, None), 3.0), MusicAction::None);
+        assert_eq!(sm.update(det(GameState::RoundEnd, None), 3.25), MusicAction::Resume);
+        assert!(!sm.is_music_paused_desired());
+    }
+
+    #[test]
+    fn death_resume_delay_waits_before_resuming() {
+        let mut sm = StateMachine::new(2, 1.0, 3).with_behavior(1.0, false);
+
+        // Confirm LiveAlive -> Pause
+        assert_eq!(sm.update(det(GameState::LiveAlive, Some(80)), 0.0), MusicAction::None);
+        assert_eq!(sm.update(det(GameState::LiveAlive, Some(80)), 0.25), MusicAction::Pause);
+        assert!(sm.is_music_paused_desired());
+
+        // Die at t=2.25 -> schedules resume for t=3.25
+        assert_eq!(sm.update(det(GameState::LiveDead, Some(70)), 2.0), MusicAction::None);
+        assert_eq!(sm.update(det(GameState::LiveDead, Some(70)), 2.25), MusicAction::None);
+        assert!(sm.is_music_paused_desired());
+
+        // Before deadline -> still paused
+        assert_eq!(sm.update(det(GameState::LiveDead, Some(69)), 3.0), MusicAction::None);
+        assert!(sm.is_music_paused_desired());
+
+        // At/after deadline -> resumes
+        assert_eq!(sm.update(det(GameState::LiveDead, Some(69)), 3.25), MusicAction::Resume);
         assert!(!sm.is_music_paused_desired());
     }
 }

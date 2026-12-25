@@ -71,7 +71,8 @@ where
             cfg.debounce_frames,
             cfg.cooldown_sec,
             cfg.pre_pause_buy_phase_sec,
-        );
+        )
+        .with_behavior(cfg.death_resume_delay_sec, cfg.keep_paused_while_spectating);
         let benchmark = BenchmarkTracker::new(cfg.benchmark_logging, default_benchmark_path());
         Self {
             cfg,
@@ -128,10 +129,20 @@ where
             new_cfg.debounce_frames,
             new_cfg.cooldown_sec,
             new_cfg.pre_pause_buy_phase_sec,
+        )
+        .with_behavior(
+            new_cfg.death_resume_delay_sec,
+            new_cfg.keep_paused_while_spectating,
         );
         if !self.dry_run && self.media.has_paused_sessions() {
             let _ = self.media.resume_if_we_paused();
         }
+        self.media.reconfigure(
+            new_cfg.pause_style,
+            new_cfg.duck_volume_pct,
+            new_cfg.preferred_media_apps.clone(),
+            new_cfg.ignored_media_apps.clone(),
+        );
         self.cfg = new_cfg;
         self.detector = new_detector;
         self.sm = new_sm;

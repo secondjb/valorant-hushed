@@ -1,7 +1,12 @@
+use std::collections::HashMap;
+
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
+
+use crate::audio::{duck_sessions, restore_sessions, SavedVolume};
+use crate::config::PauseStyle;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaSessionSnapshot {
@@ -13,6 +18,21 @@ pub trait MediaController: Send {
     fn pause(&mut self) -> anyhow::Result<bool>;
     fn resume_if_we_paused(&mut self) -> anyhow::Result<bool>;
     fn has_paused_sessions(&self) -> bool;
+    fn reconfigure(
+        &mut self,
+        _pause_style: PauseStyle,
+        _duck_volume_pct: u8,
+        _preferred_media_apps: Vec<String>,
+        _ignored_media_apps: Vec<String>,
+    ) {
+    }
+}
+
+/// Lists currently open Windows GSMTC media sessions (safe to call from tray UI).
+pub fn list_media_sessions() -> Vec<MediaSessionSnapshot> {
+    enumerate_live_sessions()
+        .map(|list| list.into_iter().map(|(_, snap)| snap).collect())
+        .unwrap_or_default()
 }
 
 fn matches_any(app_id: &str, patterns: &[String]) -> bool {
@@ -96,7 +116,10 @@ fn enumerate_live_sessions() -> anyhow::Result<
 pub struct GsmtcController {
     preferred_media_apps: Vec<String>,
     ignored_media_apps: Vec<String>,
+    pause_style: PauseStyle,
+    duck_volume_pct: u8,
     paused_session_ids: Vec<String>,
+    ducked_volumes: HashMap<u32, SavedVolume>,
 }
 
 impl GsmtcController {
@@ -104,8 +127,17 @@ impl GsmtcController {
         Self {
             preferred_media_apps,
             ignored_media_apps,
+            pause_style: PauseStyle::Pause,
+            duck_volume_pct: 15,
             paused_session_ids: Vec::new(),
+            ducked_volumes: HashMap::new(),
         }
+    }
+
+    pub fn with_style(mut self, pause_style: PauseStyle, duck_volume_pct: u8) -> Self {
+        self.pause_style = pause_style;
+        self.duck_volume_pct = duck_volume_pct.min(100);
+        self
     }
 
     fn take_resume_targets(&mut self, live_snapshots: &[MediaSessionSnapshot]) -> Vec<String> {
@@ -120,9 +152,23 @@ impl MediaController for GsmtcController {
         let live = enumerate_live_sessions()?;
         let snapshots: Vec<MediaSessionSnapshot> =
             live.iter().map(|(_, snap)| snap.clone()).collect();
-        let targets =
-            select_sessions_to_pause(&snapshots, &self.preferred_media_apps, &self.ignored_media_apps);
+        let targets = select_sessions_to_pause(
+            &snapshots,
+            &self.preferred_media_apps,
+            &self.ignored_media_apps,
+        );
         if targets.is_empty() {
+            return Ok(false);
+        }
+
+        if self.pause_style == PauseStyle::Duck {
+            let saved = duck_sessions(&targets, self.duck_volume_pct)?;
+            if !saved.is_empty() {
+                for (pid, vol) in saved {
+                    self.ducked_volumes.entry(pid).or_insert(vol);
+                }
+                return Ok(true);
+            }
             return Ok(false);
         }
 
@@ -145,8 +191,16 @@ impl MediaController for GsmtcController {
     }
 
     fn resume_if_we_paused(&mut self) -> anyhow::Result<bool> {
+        let mut resumed_any = false;
+
+        if !self.ducked_volumes.is_empty() {
+            let saved = std::mem::take(&mut self.ducked_volumes);
+            let _ = restore_sessions(&saved);
+            resumed_any = true;
+        }
+
         if self.paused_session_ids.is_empty() {
-            return Ok(false);
+            return Ok(resumed_any);
         }
 
         let live = enumerate_live_sessions()?;
@@ -154,10 +208,9 @@ impl MediaController for GsmtcController {
             live.iter().map(|(_, snap)| snap.clone()).collect();
         let targets = self.take_resume_targets(&snapshots);
         if targets.is_empty() {
-            return Ok(false);
+            return Ok(resumed_any);
         }
 
-        let mut resumed_any = false;
         for (session, snap) in live {
             if snap.is_playing || !targets.iter().any(|id| id == &snap.app_id) {
                 continue;
@@ -173,7 +226,20 @@ impl MediaController for GsmtcController {
     }
 
     fn has_paused_sessions(&self) -> bool {
-        !self.paused_session_ids.is_empty()
+        !self.paused_session_ids.is_empty() || !self.ducked_volumes.is_empty()
+    }
+
+    fn reconfigure(
+        &mut self,
+        pause_style: PauseStyle,
+        duck_volume_pct: u8,
+        preferred_media_apps: Vec<String>,
+        ignored_media_apps: Vec<String>,
+    ) {
+        self.pause_style = pause_style;
+        self.duck_volume_pct = duck_volume_pct.min(100);
+        self.preferred_media_apps = preferred_media_apps;
+        self.ignored_media_apps = ignored_media_apps;
     }
 }
 

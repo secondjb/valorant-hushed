@@ -1,81 +1,94 @@
-# Valorant Auto-Music-Pauser (`val_music`)
+# Hushed
 
-Lightweight Windows Rust app that automatically pauses music during live Valorant rounds and resumes it in buy phase, while dead/spectating, post-round, and in menus.
+Automatically pauses your music when a Valorant round is about to go live, and resumes it when you die, the round ends, or you're back in Buy Phase.
 
-## Features
+Lightweight, silent in your system tray, and **100% Vanguard-safe**.
 
-- **Auto play/pause by round state** — pauses at `0:03` left in Buy Phase (before the barrier drops), resumes on death or round end, and re-pauses on Clove/Sage/Phoenix resurrection.
-- **Smart holds** — ignores Tab scoreboard, Tactical Map (`M`/`CapsLock`), Buy Menu, and flashes; Alt-Tabbing holds the current state (and auto-pauses if Buy Phase ends while alt-tabbed).
-- **Preferred player support** — defaults to **Prism Music Player**, automatically falls back to any active Windows GSMTC player (Spotify, YouTube Music, browser tabs), and respects manual pauses.
-- **Mode filtering** — uses the local Riot lockfile to run in Ranked, Swiftplay, Unrated, Premier, and Spike Rush while skipping TDM (`hurm`) and Deathmatch.
-- **HDR & SDR capture** — dynamic Windows **HDR (FP16)** and **SDR (BGRA8)** Desktop Duplication with automatic SDR white-level scaling.
-- **~0% CPU idle** — drops DXGI capture devices, frame buffers, and HTTP clients whenever Valorant is closed or outside an allowed match.
-- **Anti-cheat safe** — zero game memory reading, hooks, or DLL injection (pure read-only screen capture + local Riot lockfile).
+## What It Does
 
-## How It Works
+- **Pauses & resumes automatically** — pauses at `0:03` left in Buy Phase (right before the barrier drops), resumes when you die or the round ends, and pauses again if you get revived (Clove, Sage, Phoenix).
+- **Works with your music player** — supports **Spotify**, **YouTube Music**, **browser tabs**, **Prism Music Player**, and any other Windows media app. Prefers Prism if it's running, otherwise picks whatever is currently playing.
+- **Respects manual pauses** — if you paused your music yourself, it won't force it back on.
+- **Doesn't freak out mid-round** — opening the scoreboard (`Tab`), map (`M`/`CapsLock`), buy menu, getting flashed, or Alt-Tabbing won't accidentally resume your music.
+- **Right modes only** — active in **Competitive, Unrated, Swiftplay, Premier, and Spike Rush**. Automatically skips **Deathmatch** and **Team Deathmatch**.
+- **HDR & SDR ready** — works out of the box on both HDR and SDR monitors.
+- **Basically invisible when idle** — shuts down screen capture whenever Valorant is closed or you're in a menu.
+
+## Quick Start
+
+**Requirements:** Windows 10 or 11, Valorant set to **Windowed Fullscreen** (`16:9`).
+
+1. Download **`val-music.exe`** from the latest release.
+2. Double-click it. It runs quietly in your system tray (bottom-right taskbar).
+3. Right-click the tray icon to configure everything:
+   - **Enabled** — turn Hushed on or off
+   - **Pause Timing** — `5s`, `3s`, `1s`, or `0s` (barrier drop) before the round starts
+   - **Game Modes** — pick which queues to run in (Competitive, Unrated, Swiftplay, Premier, Spike Rush, TDM, Deathmatch)
+   - **Pause Style** — Pause & Resume, Lower Volume (10% / 20%), or Mute (0%)
+   - **Resume Delay on Death** — Instant, `0.5s`, `1.0s`, or `2.0s`
+   - **Music Player** — Auto (any playing app) or pick a detected player
+   - **Keep music paused while spectating** — stay paused after dying until round end
+   - **Don't change music when Alt-Tabbed** — leave music as-is while you're tabbed out
+   - **Toggle Hotkey** — optional global shortcut (`Ctrl+Shift+M`, `Ctrl+Alt+M`, `F9`, `F10`)
+   - **Start with Windows** — launch automatically on login
+   - **Benchmark Logging** / **Open Config Folder** / **Reload Config** / **Exit**
+
+## Benchmarks
+
+*Placeholder values — real benchmark data coming soon.*
+
+### System Resource Usage
+
+| State | CPU (Total) | CPU (1-Core) | RAM (Working Set) | RAM (Private) | GPU VRAM |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Idle / Unfocused** | `TBD%` (peak `TBD%`) | `TBD%` (peak `TBD%`) | `TBD MB` (peak `TBD MB`) | `TBD MB` (peak `TBD MB`) | `TBD MB` (peak `TBD MB`) |
+| **Active (In-Match)** | `TBD%` (peak `TBD%`) | `TBD%` (peak `TBD%`) | `TBD MB` (peak `TBD MB`) | `TBD MB` (peak `TBD MB`) | `TBD MB` (peak `TBD MB`) |
+
+### Frame Processing Latency (Active In-Match)
+
+| Stage | Avg | Peak |
+| :--- | :---: | :---: |
+| **Screen Capture (DXGI)** | `TBD ms` | `TBD ms` |
+| **HUD Detection** | `TBD ms` | `TBD ms` |
+
+*Test system: `TBD CPU`, `TBD GPU`, `TBD resolution / HDR or SDR`, `TBD sample duration`.*
+
+## Settings (Optional)
+
+On first run, a config file is created at `%APPDATA%\ValMusicPauser\config.json` (open it via the tray menu). Most users won't need to touch it, but you can tweak:
+
+- `pre_pause_buy_phase_sec` — seconds left in Buy Phase when music pauses (default: `3`).
+- `allowed_queues` — game modes where auto-pause is active.
+- `preferred_media_apps` — apps to prioritize (default: `["prism"]`).
+- `ignored_media_apps` — apps to never pause during fallback.
+- `only_when_focused` — don't change music when Alt-Tabbed (default: `true`).
+
+---
+
+## Technical Details
+
+No game memory reading, no hooks, no DLL injection. It only uses read-only Windows Desktop Duplication screen capture (`4 Hz`), the local Riot Client lockfile to check the current queue, and the Windows GSMTC API to pause/resume media.
 
 ```text
-Riot Lockfile Gate → 4 Hz DXGI Capture → Pure-Rust HUD Detection → Debounced State Machine → Windows GSMTC
+Riot Lockfile Gate -> 4 Hz DXGI Capture -> Pure-Rust HUD Detection -> Debounced State Machine -> Windows GSMTC
 ```
 
-1. **Riot Lockfile Gate** — checks `%LOCALAPPDATA%\Riot Games\Riot Client\Config\lockfile` and `127.0.0.1` to confirm Valorant is in an allowed queue.
-2. **4 Hz DXGI Capture** — captures the Valorant monitor only while active and focused, converting HDR FP16 or SDR BGRA8 to canonical `1920x1080`.
-3. **Pure-Rust HUD Detection** — inspects calibrated HUD crops for timer digits, banners, alive/spectator state, and overlays.
-4. **Debounced State Machine → Windows GSMTC** — filters transient glitches and only resumes the media session(s) it paused.
+### Build from Source
 
-## Requirements
-
-- Windows 10 or 11
-- Valorant set to **Windowed Fullscreen (Borderless)** (`16:9`)
-
-## Install & Run
-
-### Option A: Prebuilt Binary
-Download or copy `val-music.exe` anywhere convenient and double-click it to run silently in the system tray.
-
-### Option B: Build from Source
 ```powershell
 cargo build --release --bins
 ```
-Outputs:
-- `target\release\val-music.exe` — silent background system tray app
-- `target\release\val-music-cli.exe` — console tool for live dry-runs, snapshots, replay, and calibration
 
-### Auto-Start on Login
-1. Press `Win + R`, type `shell:startup`, and press Enter.
-2. Create a shortcut to `val-music.exe` inside that folder.
-
-### Tray Menu Controls
-Right-click the tray icon for: **Status**, **Enabled** toggle, **Open Config Folder**, **Reload Config**, and **Exit**.
-
-## Configuration
-
-Auto-created on first run at `%APPDATA%\ValMusicPauser\config.json`:
-
-| Field | Default | Description |
-| :--- | :--- | :--- |
-| `poll_hz` | `4.0` | Screen-capture detection rate while active in an allowed match. |
-| `debounce_frames` | `2` | Consecutive matching frames required before switching state. |
-| `cooldown_sec` | `1.0` | Minimum time between reverse toggles (bypassed on death for fast resume). |
-| `pre_pause_buy_phase_sec` | `3` | Pause music when Buy Phase timer reaches `0:03`. |
-| `only_when_focused` | `true` | Stop capture and hold music state unchanged while alt-tabbed. |
-| `allowed_queues` | `["competitive", "swiftplay", "unrated", "premier", "spikerush"]` | Allowed Riot lockfile queue IDs (`hurm`/TDM and `deathmatch` skipped by default). |
-| `preferred_media_apps` | `["prism"]` | Case-insensitive GSMTC `SourceAppUserModelId` substrings; falls back to any playing app if none match. |
-| `ignored_media_apps` | `[]` | Substrings to never auto-pause during fallback. |
-| `hud_boxes` | 16:9 defaults | Normalized `[0..1]` HUD crop regions for `1920x1080` canonical scale. |
-
-## CLI & Troubleshooting
+- `target\release\val-music.exe` — silent system tray app
+- `target\release\val-music-cli.exe` — CLI for dry-runs, snapshots, video replay, and calibration
 
 ```powershell
-# Live dry-run (logs gate/state changes and intended actions without controlling media)
+# Live dry-run without controlling media
 .\target\release\val-music-cli.exe run --dry-run
 
-# Capture a single live frame and print DXGI / HDR / detector diagnostics
+# Capture a live frame with diagnostics
 .\target\release\val-music-cli.exe snapshot debug_crops\live_snapshot.png
 
-# Replay a recorded match video through the detector and state machine
+# Replay a match recording against ground truth
 .\target\release\val-music-cli.exe replay "C:\path\to\match.mp4" --ground-truth tests\ground_truth.json
-
-# Extract calibration PNGs with HUD box overlays
-.\target\release\val-music-cli.exe calibrate "C:\path\to\match.mp4" --out-dir debug_crops
 ```
