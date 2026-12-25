@@ -588,8 +588,8 @@ impl HudDetector {
         let mut bright_count = 0usize;
         let mut total = 0usize;
 
-        for y in (0..f.height as usize).step_by(16) {
-            for x in (0..f.width as usize).step_by(16) {
+        for y in (120usize..900).step_by(16) {
+            for x in (420usize..1500).step_by(16) {
                 let lum = bgra_luma(px_at(f, x, y));
                 lum_sum += lum;
                 if lum >= 215.0 {

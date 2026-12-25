@@ -241,6 +241,16 @@ impl Frame {
 
 pub trait FrameSource: Send {
     fn next_frame(&mut self) -> anyhow::Result<Option<Frame>>;
+
+    fn next_frame_into(&mut self, buf: &mut Frame) -> anyhow::Result<bool> {
+        match self.next_frame()? {
+            Some(frame) => {
+                *buf = frame;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
 }
 
 pub struct PngFixtureSource {

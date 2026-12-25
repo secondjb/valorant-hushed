@@ -3,10 +3,19 @@ use std::time::{Duration, Instant};
 use crate::benchmark::{default_benchmark_path, BenchmarkTracker};
 use crate::config::AppConfig;
 use crate::detectors::HudDetector;
-use crate::frame::FrameSource;
+use crate::frame::{Frame, FrameSource};
 use crate::lockfile::{GateStatus, LockfileGate};
 use crate::media::MediaController;
 use crate::state_machine::{GameState, MusicAction, StateMachine};
+
+fn trim_working_set() {
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+        );
+    }
+}
 
 const SLEEP_DISABLED: Duration = Duration::from_secs(2);
 const SLEEP_INACTIVE: Duration = Duration::from_secs(5);
@@ -34,6 +43,7 @@ where
     media: M,
     capture_factory: F,
     capture: Option<Box<dyn FrameSource>>,
+    frame_buf: Option<Frame>,
     enabled: bool,
     dry_run: bool,
     last_gate: GateStatus,
@@ -71,6 +81,7 @@ where
             media,
             capture_factory,
             capture: None,
+            frame_buf: None,
             enabled: true,
             dry_run,
             last_gate: GateStatus::Inactive,
@@ -96,7 +107,12 @@ where
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
+            let had_resources = self.capture.is_some() || self.frame_buf.is_some();
             self.capture = None;
+            self.frame_buf = None;
+            if had_resources {
+                trim_working_set();
+            }
             self.last_gate = GateStatus::Inactive;
             let action = self.sm.on_gate_inactive(self.last_now_sec);
             self.last_action = action;
@@ -120,6 +136,7 @@ where
         self.detector = new_detector;
         self.sm = new_sm;
         self.capture = None;
+        self.frame_buf = None;
         self.last_gate = GateStatus::Inactive;
         self.last_action = MusicAction::None;
         Ok(())
@@ -127,6 +144,7 @@ where
 
     pub fn shutdown(&mut self) {
         self.capture = None;
+        self.frame_buf = None;
         self.last_gate = GateStatus::Inactive;
         let action = self.sm.on_gate_inactive(self.last_now_sec);
         self.last_action = action;
@@ -166,6 +184,7 @@ where
 
         if !self.enabled {
             self.capture = None;
+            self.frame_buf = None;
             self.last_gate = GateStatus::Inactive;
             self.last_benchmark_row = self.benchmark.record(
                 now_sec,
@@ -183,7 +202,12 @@ where
         match gate {
             GateStatus::Inactive => {
                 // Zero-resource idle: release DXGI device & staging buffers immediately.
+                let had_resources = self.capture.is_some() || self.frame_buf.is_some();
                 self.capture = None;
+                self.frame_buf = None;
+                if had_resources {
+                    trim_working_set();
+                }
                 let action = self.sm.on_gate_inactive(now_sec);
                 self.last_action = action;
                 if action == MusicAction::Resume && !self.dry_run {
@@ -200,7 +224,12 @@ where
             }
             GateStatus::UnfocusedHold { .. } => {
                 // Release capture while alt-tabbed; auto-pause if a buy-phase countdown expires.
+                let had_resources = self.capture.is_some() || self.frame_buf.is_some();
                 self.capture = None;
+                self.frame_buf = None;
+                if had_resources {
+                    trim_working_set();
+                }
                 let action = self.sm.poll_unfocused_hold(now_sec);
                 self.last_action = action;
                 if action == MusicAction::Pause && !self.dry_run {
@@ -223,10 +252,17 @@ where
                     }
                 }
 
+                let buf = self.frame_buf.get_or_insert_with(|| Frame {
+                    width: 0,
+                    height: 0,
+                    bgra: Vec::new(),
+                    timestamp_sec: now_sec,
+                });
+
                 let t_cap = Instant::now();
-                let frame_opt = match self.capture.as_mut() {
-                    Some(source) => match source.next_frame() {
-                        Ok(opt) => opt,
+                let has_frame = match self.capture.as_mut() {
+                    Some(source) => match source.next_frame_into(buf) {
+                        Ok(ok) => ok,
                         Err(_) => {
                             self.capture = None;
                             return Ok(SLEEP_CAPTURE_RETRY);
@@ -236,9 +272,9 @@ where
                 };
                 let capture_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
 
-                if let Some(frame) = frame_opt {
+                if has_frame {
                     let t_det = Instant::now();
-                    let det = self.detector.analyze(&frame);
+                    let det = self.detector.analyze(buf);
                     let detect_ms = t_det.elapsed().as_secs_f64() * 1000.0;
                     let action = self.sm.update(det, now_sec);
                     self.last_action = action;

@@ -12,7 +12,7 @@ use windows::Win32::Devices::Display::{
 use windows::Win32::Foundation::{HMODULE, S_OK};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX,
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
     D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
@@ -35,6 +35,73 @@ use crate::frame::{Frame, FrameSource};
 const CANONICAL_WIDTH: u32 = 1920;
 const CANONICAL_HEIGHT: u32 = 1080;
 const DEFAULT_ACQUIRE_TIMEOUT_MS: u32 = 50;
+
+/// Canonical 1080p HUD ROIs covering 100% of `HudDetector::analyze()`.
+/// Max rect is `1080 x 390` (2160 x 780 at 4K = ~13.5 MB FP16 vs 66.35 MB full-frame).
+#[derive(Clone, Copy)]
+struct Roi1080 {
+    x1: u32,
+    y1: u32,
+    x2: u32,
+    y2: u32,
+}
+
+const HUD_ROIS: [Roi1080; 9] = [
+    Roi1080 { x1: 898, y1: 14, x2: 1022, y2: 82 },    // top_timer (124x68)
+    Roi1080 { x1: 690, y1: 122, x2: 1230, y2: 304 },  // banners (540x182)
+    Roi1080 { x1: 568, y1: 1004, x2: 712, y2: 1066 }, // alive_hud HP (144x62)
+    Roi1080 { x1: 116, y1: 848, x2: 278, y2: 878 },   // spectator_banner (162x30)
+    Roi1080 { x1: 1514, y1: 298, x2: 1896, y2: 618 }, // killed_by + card (382x320)
+    Roi1080 { x1: 1850, y1: 26, x2: 1888, y2: 64 },   // buy_menu_x (38x38)
+    Roi1080 { x1: 38, y1: 48, x2: 362, y2: 362 },     // minimap (324x314)
+    Roi1080 { x1: 420, y1: 120, x2: 1500, y2: 510 },  // center_top (1080x390)
+    Roi1080 { x1: 420, y1: 510, x2: 1500, y2: 900 },  // center_bot (1080x390)
+];
+
+const MAX_ROI_W_1080: u32 = 1080;
+const MAX_ROI_H_1080: u32 = 390;
+
+/// Fast FP16 -> linear 14-bit -> sRGB 8-bit lookup tables.
+/// Total memory: 128 KB + 16 KB = 144 KB. Eliminates `f16_to_f32` and `powf()` from the hot loop.
+pub(crate) struct Fp16Lut {
+    fp16_to_lin14: Box<[u16; 65536]>,
+    lin14_to_srgb: Box<[u8; 16385]>,
+}
+
+impl Fp16Lut {
+    pub(crate) fn new(sdr_white_scale: f32) -> Self {
+        let scale = normalize_sdr_white_scale(sdr_white_scale);
+        let mut fp16_to_lin14 = vec![0u16; 65536].into_boxed_slice();
+        for bits in 0u32..=65535 {
+            let lin = sanitize_scrgb(f16_to_f32(bits as u16), scale);
+            fp16_to_lin14[bits as usize] = (lin * 16383.0).round() as u16;
+        }
+        let mut lin14_to_srgb = vec![0u8; 16385].into_boxed_slice();
+        for i in 0u32..=16384 {
+            let lin = (i as f32) / 16383.0;
+            lin14_to_srgb[i as usize] = linear01_to_srgb_u8(lin);
+        }
+        Self {
+            fp16_to_lin14: fp16_to_lin14.try_into().unwrap(),
+            lin14_to_srgb: lin14_to_srgb.try_into().unwrap(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn tonemap_u16(&self, bits: u16) -> u8 {
+        self.lin14_to_srgb[self.fp16_to_lin14[bits as usize] as usize]
+    }
+
+    #[inline]
+    pub(crate) fn tonemap_avg4(&self, p0: u16, p1: u16, p2: u16, p3: u16) -> u8 {
+        let sum = u32::from(self.fp16_to_lin14[p0 as usize])
+            + u32::from(self.fp16_to_lin14[p1 as usize])
+            + u32::from(self.fp16_to_lin14[p2 as usize])
+            + u32::from(self.fp16_to_lin14[p3 as usize]);
+        let avg = ((sum + 2) >> 2) as usize;
+        self.lin14_to_srgb[avg]
+    }
+}
 
 /// Converts an IEEE-754 binary16 (half-precision) bit pattern into `f32`.
 /// Handles normal numbers, subnormals, signed zero, infinities, and NaNs.
@@ -392,11 +459,12 @@ pub struct DxgiCapture {
     staging_desc: Option<(u32, u32, DXGI_FORMAT)>,
     context: ID3D11DeviceContext,
     device: ID3D11Device,
-    last_frame: Option<Frame>,
+    has_valid_frame: bool,
     start_instant: Instant,
     acquire_timeout_ms: u32,
     selected_output_index: u32,
     sdr_white_scale: f32,
+    fp16_lut: Fp16Lut,
 }
 
 // SAFETY: `DxgiCapture` owns its D3D11/DXGI interfaces exclusively and only uses
@@ -433,11 +501,12 @@ impl DxgiCapture {
             staging_desc: None,
             context,
             device,
-            last_frame: None,
+            has_valid_frame: false,
             start_instant: Instant::now(),
             acquire_timeout_ms: DEFAULT_ACQUIRE_TIMEOUT_MS,
             selected_output_index: 0,
             sdr_white_scale: 1.0,
+            fp16_lut: Fp16Lut::new(1.0),
         };
         capture.reacquire()?;
         Ok(capture)
@@ -521,8 +590,11 @@ impl DxgiCapture {
                     let src_tex: ID3D11Texture2D = resource.cast()?;
                     let mut src_desc = D3D11_TEXTURE2D_DESC::default();
                     unsafe { src_tex.GetDesc(&mut src_desc) };
-                    let staging =
-                        self.ensure_staging(src_desc.Width, src_desc.Height, src_desc.Format)?;
+                    let staging = self.create_temp_staging(
+                        src_desc.Width,
+                        src_desc.Height,
+                        src_desc.Format,
+                    )?;
                     unsafe { self.context.CopyResource(&staging, &src_tex) };
                     let _ = unsafe { duplication.ReleaseFrame() };
                     if frame_info.LastPresentTime == 0 {
@@ -639,6 +711,7 @@ impl DxgiCapture {
             .find(|(n, _, _)| n == &device_name)
             .map(|(_, _, s)| normalize_sdr_white_scale(*s))
             .unwrap_or(1.0);
+        self.fp16_lut = Fp16Lut::new(self.sdr_white_scale);
         self.selected_output_index = output_idx;
 
         let supported_formats = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
@@ -657,18 +730,12 @@ impl DxgiCapture {
         Ok(())
     }
 
-    fn ensure_staging(
-        &mut self,
+    fn create_temp_staging(
+        &self,
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
     ) -> anyhow::Result<ID3D11Texture2D> {
-        if let Some(tex) = &self.staging {
-            if self.staging_desc == Some((width, height, format)) {
-                return Ok(tex.clone());
-            }
-        }
-
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
@@ -692,17 +759,157 @@ impl DxgiCapture {
                 .CreateTexture2D(&desc, None, Some(&mut staging))
                 .context("ID3D11Device::CreateTexture2D (staging) failed")?;
         }
-        let staging = staging.context("CreateTexture2D returned null staging texture")?;
+        staging.context("CreateTexture2D returned null staging texture")
+    }
+
+    fn ensure_staging(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> anyhow::Result<ID3D11Texture2D> {
+        if let Some(tex) = &self.staging {
+            if self.staging_desc == Some((width, height, format)) {
+                return Ok(tex.clone());
+            }
+        }
+
+        let staging = self.create_temp_staging(width, height, format)?;
         self.staging = Some(staging.clone());
         self.staging_desc = Some((width, height, format));
         Ok(staging)
     }
 
-    fn reuse_last_frame(&mut self, timestamp_sec: f64) -> Option<Frame> {
-        self.last_frame.as_mut().map(|frame| {
-            frame.timestamp_sec = timestamp_sec;
-            frame.clone()
-        })
+    fn write_roi_into_1080p(
+        &self,
+        staging: &ID3D11Texture2D,
+        roi: Roi1080,
+        src_w: u32,
+        src_h: u32,
+        format: DXGI_FORMAT,
+        buf: &mut Frame,
+    ) -> anyhow::Result<()> {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: `staging` is a CPU-readable staging texture owned by `self`.
+        unsafe {
+            self.context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .context("ID3D11DeviceContext::Map failed")?;
+        }
+
+        let res = (|| -> anyhow::Result<()> {
+            let row_pitch = mapped.RowPitch as usize;
+            let data_ptr = mapped.pData as *const u8;
+            if data_ptr.is_null() {
+                bail!("mapped staging texture returned null pointer");
+            }
+
+            let out_w = CANONICAL_WIDTH as usize;
+            let sx_w = (roi.x2 - roi.x1) as usize;
+            let sy_h = (roi.y2 - roi.y1) as usize;
+
+            if src_w == CANONICAL_WIDTH * 2 && src_h == CANONICAL_HEIGHT * 2 {
+                let copy_h = sy_h * 2;
+                let total_bytes = row_pitch
+                    .checked_mul(copy_h)
+                    .context("staging buffer size overflow")?;
+                let raw_bytes = unsafe { slice::from_raw_parts(data_ptr, total_bytes) };
+
+                if format == DXGI_FORMAT_B8G8R8A8_UNORM {
+                    for oy in 0..sy_h {
+                        let row0 = (oy * 2) * row_pitch;
+                        let row1 = row0 + row_pitch;
+                        let dst_row = ((roi.y1 as usize) + oy) * out_w * 4 + (roi.x1 as usize) * 4;
+                        for ox in 0..sx_w {
+                            let sx = ox * 8;
+                            let dst = dst_row + ox * 4;
+                            for c in 0..4 {
+                                let sum = u32::from(raw_bytes[row0 + sx + c])
+                                    + u32::from(raw_bytes[row0 + sx + 4 + c])
+                                    + u32::from(raw_bytes[row1 + sx + c])
+                                    + u32::from(raw_bytes[row1 + sx + 4 + c]);
+                                buf.bgra[dst + c] = ((sum + 2) / 4) as u8;
+                            }
+                        }
+                    }
+                    Ok(())
+                } else if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                    for oy in 0..sy_h {
+                        let row0 = &raw_bytes[(oy * 2) * row_pitch..(oy * 2 + 1) * row_pitch];
+                        let row1 = &raw_bytes[(oy * 2 + 1) * row_pitch..(oy * 2 + 2) * row_pitch];
+                        let dst_row = ((roi.y1 as usize) + oy) * out_w * 4 + (roi.x1 as usize) * 4;
+                        for ox in 0..sx_w {
+                            let sx = ox * 16;
+                            let r00 = u16::from_ne_bytes([row0[sx], row0[sx + 1]]);
+                            let g00 = u16::from_ne_bytes([row0[sx + 2], row0[sx + 3]]);
+                            let b00 = u16::from_ne_bytes([row0[sx + 4], row0[sx + 5]]);
+                            let r10 = u16::from_ne_bytes([row0[sx + 8], row0[sx + 9]]);
+                            let g10 = u16::from_ne_bytes([row0[sx + 10], row0[sx + 11]]);
+                            let b10 = u16::from_ne_bytes([row0[sx + 12], row0[sx + 13]]);
+                            let r01 = u16::from_ne_bytes([row1[sx], row1[sx + 1]]);
+                            let g01 = u16::from_ne_bytes([row1[sx + 2], row1[sx + 3]]);
+                            let b01 = u16::from_ne_bytes([row1[sx + 4], row1[sx + 5]]);
+                            let r11 = u16::from_ne_bytes([row1[sx + 8], row1[sx + 9]]);
+                            let g11 = u16::from_ne_bytes([row1[sx + 10], row1[sx + 11]]);
+                            let b11 = u16::from_ne_bytes([row1[sx + 12], row1[sx + 13]]);
+
+                            let dst = dst_row + ox * 4;
+                            buf.bgra[dst] = self.fp16_lut.tonemap_avg4(b00, b10, b01, b11);
+                            buf.bgra[dst + 1] = self.fp16_lut.tonemap_avg4(g00, g10, g01, g11);
+                            buf.bgra[dst + 2] = self.fp16_lut.tonemap_avg4(r00, r10, r01, r11);
+                            buf.bgra[dst + 3] = 255;
+                        }
+                    }
+                    Ok(())
+                } else {
+                    bail!("unsupported DXGI desktop format: {:?}", format);
+                }
+            } else if src_w == CANONICAL_WIDTH && src_h == CANONICAL_HEIGHT {
+                let total_bytes = row_pitch
+                    .checked_mul(sy_h)
+                    .context("staging buffer size overflow")?;
+                let raw_bytes = unsafe { slice::from_raw_parts(data_ptr, total_bytes) };
+
+                if format == DXGI_FORMAT_B8G8R8A8_UNORM {
+                    let row_bytes = sx_w * 4;
+                    for oy in 0..sy_h {
+                        let src_start = oy * row_pitch;
+                        let dst_start =
+                            ((roi.y1 as usize) + oy) * out_w * 4 + (roi.x1 as usize) * 4;
+                        buf.bgra[dst_start..dst_start + row_bytes]
+                            .copy_from_slice(&raw_bytes[src_start..src_start + row_bytes]);
+                    }
+                    Ok(())
+                } else if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                    for oy in 0..sy_h {
+                        let row = &raw_bytes[oy * row_pitch..(oy + 1) * row_pitch];
+                        let dst_row = ((roi.y1 as usize) + oy) * out_w * 4 + (roi.x1 as usize) * 4;
+                        for ox in 0..sx_w {
+                            let sx = ox * 8;
+                            let r = u16::from_ne_bytes([row[sx], row[sx + 1]]);
+                            let g = u16::from_ne_bytes([row[sx + 2], row[sx + 3]]);
+                            let b = u16::from_ne_bytes([row[sx + 4], row[sx + 5]]);
+                            let dst = dst_row + ox * 4;
+                            buf.bgra[dst] = self.fp16_lut.tonemap_u16(b);
+                            buf.bgra[dst + 1] = self.fp16_lut.tonemap_u16(g);
+                            buf.bgra[dst + 2] = self.fp16_lut.tonemap_u16(r);
+                            buf.bgra[dst + 3] = 255;
+                        }
+                    }
+                    Ok(())
+                } else {
+                    bail!("unsupported DXGI desktop format: {:?}", format);
+                }
+            } else {
+                bail!("unexpected source resolution {src_w}x{src_h} for ROI copy");
+            }
+        })();
+
+        // SAFETY: Matches the successful `Map` call above.
+        unsafe {
+            self.context.Unmap(staging, 0);
+        }
+        res
     }
 
     fn read_staging_to_1080p(
@@ -797,7 +1004,7 @@ impl DxgiCapture {
         result
     }
 
-    fn try_acquire_once(&mut self, timestamp_sec: f64) -> anyhow::Result<AcquireStep> {
+    fn try_acquire_into(&mut self, buf: &mut Frame, timestamp_sec: f64) -> anyhow::Result<AcquireStep> {
         let Some(duplication) = self.duplication.clone() else {
             return Ok(AcquireStep::NeedsReacquire);
         };
@@ -817,7 +1024,11 @@ impl DxgiCapture {
 
         match classify_acquire_hresult(hr) {
             AcquireOutcome::TimeoutReuseLast => {
-                return Ok(AcquireStep::Frame(self.reuse_last_frame(timestamp_sec)));
+                if self.has_valid_frame {
+                    buf.timestamp_sec = timestamp_sec;
+                    return Ok(AcquireStep::Frame(true));
+                }
+                return Ok(AcquireStep::Frame(false));
             }
             AcquireOutcome::AccessLostReacquire => {
                 return Ok(AcquireStep::NeedsReacquire);
@@ -835,10 +1046,14 @@ impl DxgiCapture {
         if frame_info.LastPresentTime == 0 {
             // SAFETY: Releases the frame acquired above.
             let _ = unsafe { duplication.ReleaseFrame() };
-            return Ok(AcquireStep::Frame(self.reuse_last_frame(timestamp_sec)));
+            if self.has_valid_frame {
+                buf.timestamp_sec = timestamp_sec;
+                return Ok(AcquireStep::Frame(true));
+            }
+            return Ok(AcquireStep::Frame(false));
         }
 
-        let copy_res = (|| -> anyhow::Result<(ID3D11Texture2D, u32, u32, DXGI_FORMAT)> {
+        let roi_res = (|| -> anyhow::Result<()> {
             let resource = resource.context("AcquireNextFrame returned null resource")?;
             let src_tex: ID3D11Texture2D = resource
                 .cast()
@@ -850,15 +1065,75 @@ impl DxgiCapture {
                 src_tex.GetDesc(&mut src_desc);
             }
 
-            let staging = self.ensure_staging(src_desc.Width, src_desc.Height, src_desc.Format)?;
-            // SAFETY: Both textures have matching dimensions and format.
-            unsafe {
-                self.context.CopyResource(&staging, &src_tex);
+            let is_4k = src_desc.Width == CANONICAL_WIDTH * 2
+                && src_desc.Height == CANONICAL_HEIGHT * 2;
+            let is_1080p =
+                src_desc.Width == CANONICAL_WIDTH && src_desc.Height == CANONICAL_HEIGHT;
+
+            if is_4k || is_1080p {
+                let scale = if is_4k { 2u32 } else { 1u32 };
+                let staging = self.ensure_staging(
+                    MAX_ROI_W_1080 * scale,
+                    MAX_ROI_H_1080 * scale,
+                    src_desc.Format,
+                )?;
+
+                ensure_canonical_buf(buf, timestamp_sec);
+
+                for roi in HUD_ROIS {
+                    let src_box = D3D11_BOX {
+                        left: roi.x1 * scale,
+                        top: roi.y1 * scale,
+                        front: 0,
+                        right: roi.x2 * scale,
+                        bottom: roi.y2 * scale,
+                        back: 1,
+                    };
+                    // SAFETY: `src_box` lies within `src_tex` and fits within `staging`.
+                    unsafe {
+                        self.context.CopySubresourceRegion(
+                            &staging,
+                            0,
+                            0,
+                            0,
+                            0,
+                            &src_tex,
+                            0,
+                            Some(&src_box),
+                        );
+                    }
+                    self.write_roi_into_1080p(
+                        &staging,
+                        roi,
+                        src_desc.Width,
+                        src_desc.Height,
+                        src_desc.Format,
+                        buf,
+                    )?;
+                }
+                Ok(())
+            } else {
+                // Fallback for non-1080p/non-4K desktop resolutions.
+                let staging = self.create_temp_staging(
+                    src_desc.Width,
+                    src_desc.Height,
+                    src_desc.Format,
+                )?;
+                unsafe {
+                    self.context.CopyResource(&staging, &src_tex);
+                }
+                *buf = self.read_staging_to_1080p(
+                    &staging,
+                    src_desc.Width,
+                    src_desc.Height,
+                    src_desc.Format,
+                    timestamp_sec,
+                )?;
+                Ok(())
             }
-            Ok((staging, src_desc.Width, src_desc.Height, src_desc.Format))
         })();
 
-        // Release the DXGI frame promptly before CPU-side mapping/tonemapping.
+        // Release the DXGI frame promptly.
         // SAFETY: Releases the frame acquired above.
         let release_res = unsafe { duplication.ReleaseFrame() };
         if let Err(err) = release_res {
@@ -867,15 +1142,25 @@ impl DxgiCapture {
             }
         }
 
-        let (staging, width, height, format) = copy_res?;
-        let frame = self.read_staging_to_1080p(&staging, width, height, format, timestamp_sec)?;
-        self.last_frame = Some(frame.clone());
-        Ok(AcquireStep::Frame(Some(frame)))
+        roi_res?;
+        buf.timestamp_sec = timestamp_sec;
+        self.has_valid_frame = true;
+        Ok(AcquireStep::Frame(true))
     }
 }
 
+fn ensure_canonical_buf(buf: &mut Frame, timestamp_sec: f64) {
+    let needed = (CANONICAL_WIDTH as usize) * (CANONICAL_HEIGHT as usize) * 4;
+    if buf.width != CANONICAL_WIDTH || buf.height != CANONICAL_HEIGHT || buf.bgra.len() != needed {
+        buf.width = CANONICAL_WIDTH;
+        buf.height = CANONICAL_HEIGHT;
+        buf.bgra.resize(needed, 0);
+    }
+    buf.timestamp_sec = timestamp_sec;
+}
+
 enum AcquireStep {
-    Frame(Option<Frame>),
+    Frame(bool),
     NeedsReacquire,
 }
 
@@ -984,17 +1269,42 @@ fn tonemap_and_downsample_fp16_4k_to_1080p(
 
 impl FrameSource for DxgiCapture {
     fn next_frame(&mut self) -> anyhow::Result<Option<Frame>> {
+        let mut buf = Frame {
+            width: 0,
+            height: 0,
+            bgra: Vec::new(),
+            timestamp_sec: 0.0,
+        };
+        if self.next_frame_into(&mut buf)? {
+            Ok(Some(buf))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn next_frame_into(&mut self, buf: &mut Frame) -> anyhow::Result<bool> {
         let timestamp_sec = self.start_instant.elapsed().as_secs_f64();
 
-        match self.try_acquire_once(timestamp_sec)? {
-            AcquireStep::Frame(frame) => Ok(frame),
+        match self.try_acquire_into(buf, timestamp_sec)? {
+            AcquireStep::Frame(ok) => Ok(ok),
             AcquireStep::NeedsReacquire => {
                 if self.reacquire().is_err() {
-                    return Ok(self.reuse_last_frame(timestamp_sec));
+                    if self.has_valid_frame {
+                        buf.timestamp_sec = timestamp_sec;
+                        return Ok(true);
+                    }
+                    return Ok(false);
                 }
-                match self.try_acquire_once(timestamp_sec)? {
-                    AcquireStep::Frame(frame) => Ok(frame),
-                    AcquireStep::NeedsReacquire => Ok(self.reuse_last_frame(timestamp_sec)),
+                match self.try_acquire_into(buf, timestamp_sec)? {
+                    AcquireStep::Frame(ok) => Ok(ok),
+                    AcquireStep::NeedsReacquire => {
+                        if self.has_valid_frame {
+                            buf.timestamp_sec = timestamp_sec;
+                            Ok(true)
+                        } else {
+                            Ok(false)
+                        }
+                    }
                 }
             }
         }
@@ -1137,5 +1447,33 @@ mod tests {
             classify_acquire_hresult(0x8000_4005u32 as i32), // E_FAIL
             AcquireOutcome::Fatal
         );
+    }
+
+    #[test]
+    fn fp16_lut_matches_exact_tonemap_within_1_lsb() {
+        let scales = [1.0f32, 2.5f32, 3.0f32];
+        let samples: [u16; 7] = [
+            FP16_ZERO,
+            0x3923, // ~0.642 (mid-gray at 240 nits)
+            FP16_HALF,
+            FP16_ONE,
+            FP16_FOUR,
+            FP16_NEG_ONE,
+            FP16_NAN,
+        ];
+
+        for scale in scales {
+            let lut = Fp16Lut::new(scale);
+            for &s in &samples {
+                let px = [s, s, s, FP16_ONE];
+                let exact = tonemap_fp16_to_bgra8_with_sdr_white(&px, 1, 1, scale)[0];
+                let fast = lut.tonemap_u16(s);
+                let diff = (i16::from(exact) - i16::from(fast)).abs();
+                assert!(
+                    diff <= 1,
+                    "scale={scale} bits=0x{s:04X}: exact={exact}, fast={fast}, diff={diff}"
+                );
+            }
+        }
     }
 }
