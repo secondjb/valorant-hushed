@@ -2,12 +2,12 @@
 
 Automatically pauses your music when a Valorant round is about to go live, and resumes it when you die, the round ends, or you're back in Buy Phase.
 
-Lightweight, silent in your system tray, and **100% Vanguard-safe**.
+Lightweight, silent in your system tray — no game memory reading, hooks, or DLL injection.
 
 ## What It Does
 
 - **Pauses & resumes automatically** — pauses at `0:03` left in Buy Phase (right before the barrier drops), resumes when you die or the round ends, and pauses again if you get revived (Clove, Sage, Phoenix).
-- **Works with your music player** — supports **Spotify**, **YouTube Music**, **browser tabs**, **Prism Music Player**, and any other Windows media app. Prefers Prism if it's running, otherwise picks whatever is currently playing.
+- **Works with your music player** — supports **Spotify**, **YouTube Music**, **browser tabs**, [**Prism Music Player**](https://github.com/secondjb/Prism-Music-Player), and any other Windows media app. Prefers Prism if it's running, otherwise picks whatever is currently playing.
 - **Respects manual pauses** — if you paused your music yourself, it won't force it back on.
 - **Doesn't freak out mid-round** — opening the scoreboard (`Tab`), map (`M`/`CapsLock`), buy menu, getting flashed, or Alt-Tabbing won't accidentally resume your music.
 - **Right modes only** — active in **Competitive, Unrated, Swiftplay, Premier, and Spike Rush**. Automatically skips **Deathmatch** and **Team Deathmatch**.
@@ -94,3 +94,7 @@ cargo build --release --bins
 # Replay a match recording against ground truth
 .\target\release\val-music-cli.exe replay "C:\path\to\match.mp4" --ground-truth tests\ground_truth.json
 ```
+
+## License
+
+[MIT](LICENSE)
