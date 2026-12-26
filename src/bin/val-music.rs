@@ -71,6 +71,7 @@ const GAME_MODES: &[(&str, &str)] = &[
     ("Swiftplay", "swiftplay"),
     ("Premier", "premier"),
     ("Spike Rush", "spikerush"),
+    ("Custom Game", "custom"),
     ("Team Deathmatch", "hurm"),
     ("Deathmatch", "deathmatch"),
 ];
@@ -674,7 +675,7 @@ fn format_status_label(status: &RuntimeStatus) -> String {
         return "Status: Disabled".to_string();
     }
     match &status.gate {
-        GateStatus::Inactive => "Status: Idle (Valorant not running)".to_string(),
+        GateStatus::Inactive => "Status: Idle (waiting for match)".to_string(),
         GateStatus::UnfocusedHold { queue_id } => {
             format!("Status: Hold ({queue_id}, alt-tabbed) — {:?}", status.state)
         }

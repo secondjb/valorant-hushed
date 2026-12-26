@@ -119,7 +119,7 @@ pub fn parse_valorant_presence(presences_json: &Value, my_puuid: &str) -> Option
         })?
         .to_string();
 
-    let queue_id = private_json
+    let mut queue_id = private_json
         .get("queueId")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
@@ -128,9 +128,34 @@ pub fn parse_valorant_presence(presences_json: &Value, my_puuid: &str) -> Option
                 .get("matchPresenceData")
                 .and_then(|m| m.get("queueId"))
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
         })
         .unwrap_or("")
         .to_string();
+
+    if queue_id.is_empty() {
+        let provisioning_flow = private_json
+            .get("provisioningFlow")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                private_json
+                    .get("matchPresenceData")
+                    .and_then(|m| m.get("provisioningFlow"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                private_json
+                    .get("partyPresenceData")
+                    .and_then(|p| p.get("partyOwnerProvisioningFlow"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            });
+        if provisioning_flow.is_some_and(|f| f.eq_ignore_ascii_case("CustomGame")) {
+            queue_id = "custom".to_string();
+        }
+    }
 
     Some(PresenceInfo {
         session_loop_state,
@@ -399,6 +424,42 @@ mod tests {
             PresenceInfo {
                 session_loop_state: "INGAME".to_string(),
                 queue_id: "swiftplay".to_string(),
+            }
+        );
+
+        // Custom games send an empty queueId with provisioningFlow = "CustomGame".
+        let custom_payload = json!({
+            "isIdle": false,
+            "isValid": true,
+            "matchPresenceData": {
+                "gameScoreType": "Rounds",
+                "matchMap": "/Game/Maps/Jam/Jam",
+                "provisioningFlow": "CustomGame",
+                "queueId": "",
+                "sessionLoopState": "INGAME"
+            },
+            "partyPresenceData": {
+                "partyOwnerProvisioningFlow": "CustomGame",
+                "partyOwnerSessionLoopState": "INGAME",
+                "partyState": "CUSTOM_GAME_SETUP"
+            }
+        });
+        let custom_presences = json!({
+            "presences": [
+                {
+                    "puuid": "my-puuid",
+                    "product": "valorant",
+                    "private": STANDARD.encode(custom_payload.to_string())
+                }
+            ]
+        });
+        let parsed_custom = parse_valorant_presence(&custom_presences, "my-puuid")
+            .expect("custom game presence should decode");
+        assert_eq!(
+            parsed_custom,
+            PresenceInfo {
+                session_loop_state: "INGAME".to_string(),
+                queue_id: "custom".to_string(),
             }
         );
     }

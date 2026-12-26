@@ -88,6 +88,7 @@ impl Default for AppConfig {
                 "unrated".to_string(),
                 "premier".to_string(),
                 "spikerush".to_string(),
+                "custom".to_string(),
             ],
             preferred_media_apps: vec!["prism".to_string()],
             ignored_media_apps: Vec::new(),
@@ -167,6 +168,7 @@ mod tests {
         assert!(cfg.is_queue_allowed("unrated"));
         assert!(cfg.is_queue_allowed("premier"));
         assert!(cfg.is_queue_allowed("spikerush"));
+        assert!(cfg.is_queue_allowed("custom"));
         assert!(!cfg.is_queue_allowed("hurm"));
         assert!(!cfg.is_queue_allowed("deathmatch"));
         assert!(!cfg.is_queue_allowed(""));
